@@ -1,0 +1,559 @@
+diff --git a/.claude/skills/kindle-trmnl/SKILL.md b/.claude/skills/kindle-trmnl/SKILL.md
+index e7feec462a540be356218d3912a7999b88cdc291..11144a79a991b2fda955d388adf9ccc633c608a9 100644
+--- a/.claude/skills/kindle-trmnl/SKILL.md
++++ b/.claude/skills/kindle-trmnl/SKILL.md
+@@ -91,6 +91,8 @@ Timetable ("My Day" screen, for a child): the studio's Timetable tab holds the w
+ 
+ Telegram (same tab): the parent creates a bot with @BotFather, pastes its token into the studio themselves (never ask for it or type it for them), presses Start in the bot's chat, then Allow in the studio. Allowed chats get tick messages and the daily summary, and can add tasks ("17:30 Piano practice", "tomorrow 08:00 Pack bag", "list", "undo"; in groups use /add, /list, /undo). It uses long polling, so only one server may run with a given token. `TG_API` overrides the API address for tests.
+ 
++School timetable ("School" screen): the studio's School tab holds class times, subjects for Monday to Saturday, what to pack (every day and per subject), special days (`special`: one date with its own rows, which wins over the week and holidays) and holidays, stored as `school` in config.json. The screen shows today until the last class ends, then the next school day; the day buttons and Week are temporary views that reset after 30 minutes.
++
+ On the Kindle: tap a left button to switch screens, tap the top bar for Controls, tap a task or habit box to tick it, "+" on Today adds a task with the Kindle keyboard. Hold anywhere to close the dashboard.
+ 
+ ## Optional: Stats screen (Instagram followers, YouTube subscribers)
+diff --git a/server/server.py b/server/server.py
+index 914bafdcf5b39f586bbe846116a14a2481d4d315..63c32535f4377ad5729fe71120f9719db3e8bf08 100644
+--- a/server/server.py
++++ b/server/server.py
+@@ -40,6 +40,11 @@ DEFAULT_CFG = {
+         {"id": "r5", "time": "20:00", "name": "Read for 20 minutes", "days": [0, 1, 2, 3, 4, 5, 6]},
+         {"id": "r6", "time": "20:30", "name": "Pack school bag", "days": [6, 0, 1, 2, 3]},
+     ],
++    # School timetable, edited in the studio's School tab. subjects = Monday to Saturday; a row with "break" is the same every day.
++    # {"rows": [{"start": "08:00", "end": "08:40", "break": "", "subjects": ["Maths", ...]}], "daily": "Water bottle",
++    #  "pack": {"Art": "Colours, drawing book"}, "holidays": [{"from": "2027-01-26", "to": "", "name": "Republic Day"}],
++    #  "special": [{"date": "2027-02-05", "name": "Sports Day", "rows": [{"start": "08:00", "end": "09:00", "break": "", "subject": "Games"}]}]}
++    "school": {"rows": [], "daily": "", "pack": {}, "holidays": [], "special": []},
+     # Gmail updates. app_password is a Google "App password" the parent creates; it never leaves this computer.
+     "email": {"to": "", "from": "", "app_password": "", "on_tick": True, "summary_time": "20:30"},
+     # Telegram bot: same updates, and approved chats can add tasks. The parent pastes the token in the studio.
+@@ -63,7 +68,7 @@ S = load_json(STATE_PATH, {})
+ for k, v in {"pin": None, "idx": -1, "tasks": [], "habit_log": {}, "events": [], "weather": {}, "news": [],
+              "quote": {}, "photo_i": 0, "next_id": 1,
+              "tt_log": {}, "tt_extra": {}, "outbox": [], "email_status": {},
+-             "tg_pending": [], "tg_last": {}, "tg_error": ""}.items():
++             "tg_pending": [], "tg_last": {}, "tg_error": "", "school_pack": {}, "school_view": {}}.items():
+     S.setdefault(k, v)
+ 
+ 
+@@ -271,7 +276,7 @@ GREY, MID = 150, 110
+ _fonts = {}
+ FONT_SANS = os.path.join(HERE, "fonts", "IBMPlexSans.ttf")
+ FONT_MONO = os.path.join(HERE, "fonts", "IBMPlexMono-Bold.ttf")
+-LABELS = {"timetable": "My Day", "today": "Today", "calendar": "Calendar", "habits": "Habits", "days": "Days", "weather": "Weather",
++LABELS = {"timetable": "My Day", "school": "School", "today": "Today", "calendar": "Calendar", "habits": "Habits", "days": "Days", "weather": "Weather",
+           "news": "News", "quote": "Quote", "note": "Note", "photo": "Photo", "stats": "Stats"}
+ 
+ 
+@@ -434,6 +439,10 @@ def icon(d, key, cx, cy, col):
+     if key == "timetable":  # clock
+         d.ellipse((cx - 12, cy - 12, cx + 12, cy + 12), outline=col, width=3)
+         d.line((cx, cy - 7, cx, cy, cx + 6, cy + 4), fill=col, width=3)
++    elif key == "school":  # graduation cap
++        d.polygon([(cx - 15, cy - 4), (cx, cy - 11), (cx + 15, cy - 4), (cx, cy + 3)], fill=col)
++        d.line([(cx - 9, cy + 1), (cx - 9, cy + 7), (cx, cy + 11), (cx + 9, cy + 7), (cx + 9, cy + 1)], fill=col, width=3)
++        d.line((cx + 14, cy - 4, cx + 14, cy + 7), fill=col, width=2)
+     elif key == "today":
+         d.rounded_rectangle((cx - 11, cy - 11, cx + 11, cy + 11), radius=4, outline=col, width=3)
+         d.line((cx - 6, cy, cx - 1, cy + 6, cx + 7, cy - 6), fill=col, width=3)
+@@ -1029,6 +1038,250 @@ def mailer():
+         time.sleep(15)
+ 
+ 
++# ---------------------------------------------------------------- school timetable
++DAY3 = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
++
++
++def school():
++    return CFG.get("school") or {}
++
++
++def school_holiday(day):
++    """Name of the holiday on this day, or None."""
++    iso = day.isoformat()
++    for h in school().get("holidays", []):
++        if h["from"] <= iso <= (h.get("to") or h["from"]):
++            return h.get("name") or "Holiday"
++    return None
++
++
++def school_rows(wd):
++    """That weekday's rows from the first class to the last, with period numbers. Empty if there are no classes."""
++    return school_trim([{**r, "subject": "" if r.get("break") or wd > 5 else r["subjects"][wd]} for r in school().get("rows", [])])
++
++
++def school_special(day):
++    """The one-off timetable for this date, or None."""
++    return next((x for x in school().get("special", []) if x["date"] == day.isoformat()), None)
++
++
++def school_day(day):
++    """What really happens on a date: its special timetable, else nothing on a holiday, else the weekly one."""
++    sp = school_special(day)
++    if sp:
++        return school_trim(sp["rows"])
++    return [] if school_holiday(day) else school_rows(day.weekday())
++
++
++def school_trim(rows):
++    out, n = [], 0
++    for i, r in enumerate(rows):
++        end = r.get("end") or (rows[i + 1]["start"] if i + 1 < len(rows) else "")
++        if r.get("break"):
++            out.append({"start": r["start"], "end": end, "name": r["break"], "n": 0, "real": False})
++        else:
++            n += 1
++            name = r["subject"]
++            out.append({"start": r["start"], "end": end, "name": name or "Free", "n": n, "real": bool(name)})
++    real = [i for i, r in enumerate(out) if r["real"]]
++    return out[real[0]:real[-1] + 1] if real else []
++
++
++def school_auto_day():
++    """Today until the last class ends, then the next school day. None if nothing is coming up."""
++    t = now()
++    for k in range(90):
++        day = t.date() + timedelta(days=k)
++        rows = school_day(day)
++        if rows and (k or t.strftime("%H:%M") < (rows[-1]["end"] or "23:59")):
++            return day
++    return None
++
++
++def school_pack(day):
++    """What to pack: the every-day items, then items for that day's subjects."""
++    pack = {k.lower(): v for k, v in school().get("pack", {}).items()}
++    texts = [school().get("daily", "")] + [pack.get(r["name"].lower(), "") for r in school_day(day) if r["real"]]
++    items = {}
++    for x in ",".join(texts).split(","):
++        if x.strip():
++            items.setdefault(x.strip().lower(), x.strip())
++    return list(items.values())
++
++
++def draw_school():
++    c = Canvas("school", "School")
++    d, y = c.d, HEAD + 10
++    tdy = today()
++    coming = [tdy + timedelta(days=(w - tdy.weekday()) % 7) for w in range(7)]  # the next Monday, Tuesday, ...
++    days = [w for w in range(7) if school_rows(w) or school_special(coming[w])]
++    auto = school_auto_day()
++    if not days and not auto:
++        d.text((CX, y + 20), "No classes yet.", font=F(24, "Bold"), fill=0)
++        d.text((CX, y + 56), "Add them on the studio website, in the School tab.", font=F(20), fill=0)
++        return c.finish()
++    view = S.get("school_view") or {}
++    v = view.get("v", "") if view.get("until", "") > now().isoformat() else ""  # a tapped day goes back to automatic
++    if v.isdigit():
++        day = coming[int(v)]
++    else:
++        day = auto or tdy
++    # day buttons
++    cw = (CR - CX - 8 * len(days)) / (len(days) + 1)
++    for i, w in enumerate(days):
++        x = CX + i * (cw + 8)
++        c.chip((int(x), y, int(x + cw), y + 34), DAY3[w] + ("*" if school_special(coming[w]) else ""), on=v != "week" and day.weekday() == w, size=17, a="school", v=str(w))
++    c.chip((int(CR - cw), y, CR, y + 34), "Week", on=v == "week", size=17, a="school", v="" if v == "week" else "week")
++    top = y + 46
++    if v == "week":
++        draw_school_week(c, [w for w in days if school_rows(w)], top)
++        return c.finish()
++
++    away = (day - tdy).days
++    when = "Today" if away == 0 else ("Tomorrow" if away == 1 else day.strftime("%A"))
++    d.text((CX, top), when, font=F(24, "Bold"), fill=0)
++    d.text((CX + d.textlength(when, font=F(24, "Bold")) + 10, top + 7), day.strftime("%a %d %b" if away < 2 else "%d %b"), font=F(17, "Medium"), fill=0)
++    rows, pack, sp = school_day(day), school_pack(day), school_special(day)
++    right = CR - 226 if pack and rows else CR
++    if sp:  # a tag beside the date
++        x = CX + d.textlength(when, font=F(24, "Bold")) + 10 + d.textlength(day.strftime("%a %d %b" if away < 2 else "%d %b"), font=F(17, "Medium")) + 12
++        lab = fit(d, sp["name"] or "Special day", F(16, "Bold"), right - 32 - x)
++        d.rounded_rectangle((x, top + 3, x + d.textlength(lab, font=F(16, "Bold")) + 18, top + 30), radius=6, fill=0)
++        d.text((x + 9, top + 6), lab, font=F(16, "Bold"), fill=255)
++    top += 38
++    hol = None if sp else school_holiday(day)
++    if hol:
++        for k, line in enumerate(wrap(d, f"No school: {hol}", F(30, "Bold"), CR - CX - 20, 3)):
++            d.text((CX, top + 40 + k * 40), line, font=F(30, "Bold"), fill=0)
++        if auto:
++            d.text((CX, top + 170), f"Back to school on {auto.strftime('%A %d %B')}.", font=F(20), fill=0)
++        return c.finish()
++
++    if not rows:
++        d.text((CX, top + 40), "No classes", font=F(30, "Bold"), fill=0)
++        return c.finish()
++    hhmm = now().strftime("%H:%M") if away == 0 else ""
++    weights = [.62 if not r["n"] else 1 for r in rows]
++    unit = min(54, (LH - 10 - top) / sum(weights))
++    fs = 23 if unit >= 44 else (20 if unit >= 34 else 16)
++    yy = top
++    for r, wt in zip(rows, weights):
++        h = unit * wt
++        cy = yy + h / 2
++        on = bool(hhmm and r["start"] <= hhmm < (r["end"] or "24:00"))
++        past = bool(hhmm and r["end"] and r["end"] <= hhmm)
++        col = 255 if on else (MID if past else 0)
++        if on:
++            d.rounded_rectangle((CX - 6, yy + 1, right - 14, yy + h - 2), radius=8, fill=0)
++        if r["n"]:
++            d.text((CX + 4, cy - fs * .55), r["start"], font=F(fs - 4, "Medium"), fill=col)
++            weight = "SemiBold" if r["real"] else "Regular"
++            d.text((CX + 72, cy - fs * .68), fit(d, r["name"], F(fs, weight), right - 14 - CX - 82 - (52 if on else 0)), font=F(fs, weight), fill=col)
++            if on:
++                d.text((right - 26 - d.textlength("NOW", font=F(15, "Bold")), cy - 10), "NOW", font=F(15, "Bold"), fill=255)
++            else:
++                d.line((CX, yy + h - 1, right - 16, yy + h - 1), fill=GREY, width=1)
++        else:  # break: a thin shaded strip
++            if not on:
++                d.rectangle((CX, yy + 3, right - 16, yy + h - 4), fill=235)
++            bf = F(max(13, min(16, int(h) - 10)), "Medium")
++            d.text((CX + 4, cy - bf.size * .65), r["start"], font=bf, fill=col)
++            d.text((CX + 72, cy - bf.size * .65), fit(d, r["name"], bf, right - CX - 100), font=bf, fill=col)
++        yy += h
++    if pack:
++        done = S["school_pack"].get(day.isoformat(), [])
++        x, ptop = right, top - 36
++        d.rounded_rectangle((x, ptop, CR, LH - 12), radius=10, outline=0, width=2)
++        d.text((x + 14, ptop + 10), "Pack your bag", font=F(20, "Bold"), fill=0)
++        all_in = all(i in done for i in pack)
++        foot = 46 if all_in else 0
++        ih = min(44, (LH - 20 - foot - ptop - 44) / len(pack))
++        pf = 18 if ih >= 30 else 14
++        b = min(24, int(ih) - 6)
++        for i, it in enumerate(pack):
++            iy = ptop + 44 + i * ih
++            cy, on = iy + ih / 2, it in done
++            d.rounded_rectangle((x + 14, cy - b / 2, x + 14 + b, cy + b / 2), radius=5, outline=0, width=2, fill=0 if on else 255)
++            if on:
++                d.line((x + 14 + b * .22, cy, x + 14 + b * .42, cy + b * .22, x + 14 + b * .78, cy - b * .24), fill=255, width=3)
++            d.text((x + 24 + b, cy - pf * .66), fit(d, it, F(pf), CR - x - b - 36), font=F(pf), fill=MID if on else 0)
++            c.zone((x, iy, CR, iy + ih), a="pack", day=day.isoformat(), item=it)
++        if all_in:
++            d.rounded_rectangle((x + 10, LH - 56, CR - 10, LH - 22), radius=8, fill=0)
++            d.text(((x + CR - d.textlength("Bag packed!", font=F(18, "Bold"))) / 2, LH - 51), "Bag packed!", font=F(18, "Bold"), fill=255)
++    return c.finish()
++
++
++def draw_school_week(c, days, top):
++    """The normal week. Special days differ from it, so they are only marked with * on the buttons above."""
++    d, rows = c.d, school().get("rows", [])
++    if not days:
++        c.d.text((CX, top + 20), "No weekly classes yet.", font=F(20), fill=0)
++        return
++    x0 = CX + 56
++    cw = (CR - x0) / len(days)
++    weights = [.55 if r.get("break") else 1 for r in rows]
++    unit = min(62, (LH - 12 - top - 30) / sum(weights))
++    fs = 17 if unit >= 38 and len(days) <= 5 else (15 if unit >= 26 else 12)
++    for i, w in enumerate(days):
++        x, on = x0 + i * cw, w == today().weekday()
++        if on:
++            d.rectangle((x, top, x + cw - 1, top + 27), fill=0)
++        d.text((x + (cw - d.textlength(DAY3[w], font=F(17, "Bold"))) / 2, top + 3), DAY3[w], font=F(17, "Bold"), fill=255 if on else 0)
++    yy, breaks = top + 30, []
++    for r, wt in zip(rows, weights):
++        h = unit * wt
++        if r.get("break"):
++            d.rectangle((CX, yy + 1, CR, yy + h - 1), fill=235)
++            bf = F(max(11, min(14, int(h) - 6)), "Medium")
++            breaks.append((x0 + 5, yy + h / 2 - bf.size * .65, r["break"], bf, h))
++        else:
++            bf = F(14, "Medium")
++            for i, w in enumerate(days):
++                f = F(fs, "SemiBold" if w == today().weekday() else "Regular")
++                lines = wrap(d, r["subjects"][w], f, cw - 10, 2 if h >= fs * 2.6 else 1)
++                if any(d.textlength(word, font=f) > cw - 10 for word in r["subjects"][w].split()):
++                    lines = [fit(d, r["subjects"][w], f, cw - 10)]
++                for k, line in enumerate(lines):
++                    d.text((x0 + i * cw + 5, yy + h / 2 - len(lines) * fs * .62 + k * fs * 1.15 - 2), line, font=f, fill=0)
++            d.line((CX, yy + h, CR, yy + h), fill=GREY, width=1)
++        d.text((CX, yy + h / 2 - bf.size * .65), r["start"], font=bf, fill=0)
++        yy += h
++    for i in range(len(days)):
++        d.line((x0 + i * cw, top, x0 + i * cw, yy), fill=GREY, width=1)
++    for x, y, name, bf, h in breaks:  # over the column lines
++        d.rectangle((x - 5, y + bf.size * .65 - h / 2 + 1, CR, y + bf.size * .65 + h / 2 - 1), fill=235)
++        d.text((x, y), name, font=bf, fill=0)
++
++
++def clean_school(b):
++    ok = lambda t: t if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(t or "")) else ""
++    txt = lambda x, n: " ".join(str(x or "").split())[:n]
++    isday = lambda x: x if re.fullmatch(r"\d{4}-\d\d-\d\d", str(x or "")) else ""
++    rows = []
++    for r in (b.get("rows") or [])[:16]:
++        if not ok(r.get("start")):
++            continue
++        row = {"start": ok(r["start"]), "end": ok(r.get("end")), "break": "", "subjects": [""] * 6}
++        if r.get("break"):
++            row["break"] = txt(r["break"], 30) or "Break"
++        else:
++            row["subjects"] = [txt(s, 30) for s in (list(r.get("subjects") or []) + [""] * 6)[:6]]
++        rows.append(row)
++    pack = b.get("pack") if isinstance(b.get("pack"), dict) else {}
++    hol = [{"from": isday(h.get("from")), "to": isday(h.get("to")), "name": txt(h.get("name"), 40)} for h in (b.get("holidays") or [])[:40]]
++    special = {}
++    for x in (b.get("special") or [])[:60]:
++        if isday(x.get("date")):
++            special[x["date"]] = {"date": x["date"], "name": txt(x.get("name"), 40), "rows": sorted(
++                ({"start": ok(r.get("start")), "end": ok(r.get("end")), "break": txt(r.get("break"), 30),
++                  "subject": "" if r.get("break") else txt(r.get("subject"), 30)} for r in (x.get("rows") or [])[:16] if ok(r.get("start"))),
++                key=lambda r: r["start"])}
++    return {"special": [special[k] for k in sorted(special)], "rows": sorted(rows, key=lambda r: r["start"]), "daily": txt(b.get("daily"), 200),
++            "pack": {txt(k, 30): txt(v, 200) for k, v in list(pack.items())[:40] if txt(k, 30) and txt(v, 200)},
++            "holidays": sorted((h for h in hol if h["from"]), key=lambda h: h["from"])}
++
++
+ def habit_state(name, day):
+     return S["habit_log"].get(day.isoformat(), {}).get(name)
+ 
+@@ -1332,7 +1585,7 @@ def draw_stats():
+     return c.finish()
+ 
+ 
+-DRAW = {"timetable": draw_timetable, "today": draw_today, "calendar": draw_calendar, "habits": draw_habits, "days": draw_days, "weather": draw_weather,
++DRAW = {"timetable": draw_timetable, "school": draw_school, "today": draw_today, "calendar": draw_calendar, "habits": draw_habits, "days": draw_days, "weather": draw_weather,
+         "news": draw_news, "quote": draw_quote, "stats": draw_stats, "note": draw_note, "photo": draw_photo, "controls": draw_controls}
+ 
+ 
+@@ -1399,6 +1652,14 @@ def do_action(q):
+         elif a == "tt_add" and q.get("text", "").strip():
+             tt_add(q["text"], source=q.get("src", "kindle"), at=q.get("time"))
+             S["pin"] = "timetable"
++        elif a == "school" and q.get("v", "") in ("", "week", "0", "1", "2", "3", "4", "5", "6"):
++            S["school_view"] = {"v": q.get("v", ""), "until": (now() + timedelta(minutes=30)).isoformat()}
++            S["pin"] = "school"
++        elif a == "pack" and re.fullmatch(r"\d{4}-\d\d-\d\d", q.get("day", "")) and q.get("item") in school_pack(date.fromisoformat(q["day"])):
++            log = S["school_pack"].setdefault(q["day"], [])
++            log.remove(q["item"]) if q["item"] in log else log.append(q["item"])
++            S["school_pack"] = {k: v for k, v in S["school_pack"].items() if k >= today().isoformat()}
++            S["pin"] = "school"
+         elif a == "habit" and q.get("name") in [h["name"] for h in CFG.get("habits", [])]:
+             day = q.get("day") or today().isoformat()
+             if day <= today().isoformat():
+@@ -1496,6 +1757,8 @@ def clean_settings(b):
+             days = sorted({int(x) for x in t.get("days", []) if str(x).isdigit() and 0 <= int(x) <= 6})
+             rows.append({"id": tid, "time": tm, "name": nm, "days": days})
+         out["timetable"] = rows
++    if isinstance(b.get("school"), dict):
++        out["school"] = clean_school(b["school"])
+     if "kid_name" in b:
+         out["kid_name"] = " ".join(str(b["kid_name"]).split())[:30]
+     if isinstance(b.get("calendars"), list):
+@@ -1578,7 +1841,7 @@ class Handler(BaseHTTPRequestHandler):
+             return self.send(open(os.path.join(HERE, "studio.html"), "rb").read(), "text/html; charset=utf-8")
+         if u.path == "/studio/state":
+             return self.send({"cfg": {k: CFG.get(k) for k in ("screens", "rotation", "habits", "calendars", "countdown",
+-                                                             "note", "city", "week_hours", "timetable", "kid_name")},
++                                                             "note", "city", "week_hours", "timetable", "kid_name", "school")},
+                               "tt_today": {"items": tt_items(), "done": tt_done()},
+                               "email": {**{k: v for k, v in (CFG.get("email") or {}).items() if k != "app_password"},
+                                         "has_password": bool((CFG.get("email") or {}).get("app_password"))},
+diff --git a/server/studio.html b/server/studio.html
+index 58ba11ff7c7b6e87e5f61aa7d111aade94f78a89..240a3e05103f54e03002d4d1b55c8ec543bbe98d 100644
+--- a/server/studio.html
++++ b/server/studio.html
+@@ -26,7 +26,7 @@ button.go { background: var(--mark); border-color: var(--mark); color: var(--mar
+ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 3px solid var(--mark); outline-offset: 2px; }
+ input[type=text], input[type=date], input[type=url], input[type=time], input[type=email], input[type=password], textarea { font: 14px var(--sans); padding: 7px 8px; border: 1.5px solid var(--rule); border-radius: 6px; background: var(--paper); color: var(--ink); width: 100%; min-width: 0; }
+ textarea { min-height: 120px; resize: vertical; }
+-label.f { display: grid; gap: 3px; font-size: 13px; color: var(--ink2); }
++label.f { min-width: 0; display: grid; gap: 3px; font-size: 13px; color: var(--ink2); }
+ .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+ .note { font-size: 13px; color: var(--ink2); margin: 0; }
+ .pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+@@ -46,6 +46,17 @@ label.f { display: grid; gap: 3px; font-size: 13px; color: var(--ink2); }
+ .prog div { display: grid; grid-template-columns: auto 60px 1fr auto auto; gap: 8px; align-items: center; }
+ .ok { color: var(--mark); font-weight: 600; } .bad { color: var(--warn); font-weight: 600; }
+ @media (max-width: 640px) { .tt { grid-template-columns: 90px 1fr auto; } .tt .days { grid-column: 1 / -1; } }
++.scroll { overflow-x: auto; }
++table.sch { border-collapse: collapse; min-width: 1020px; width: 100%; }
++table.sch th { font-size: 12px; text-align: left; padding: 2px 4px; color: var(--ink2); }
++table.sch td { padding: 2px; } table.sch input[type=time] { width: 112px; } table.sch input[type=text] { font-size: 13px; padding: 7px 5px; }
++table.sch input::-webkit-calendar-picker-indicator { margin: 0; } table.sch input[list]::-webkit-calendar-picker-indicator { display: none !important; }
++.hol { display: grid; grid-template-columns: 150px 150px 1fr auto; gap: 6px; align-items: end; }
++.spday { border: 1.5px solid var(--rule); border-radius: 8px; padding: 10px; display: grid; gap: 8px; }
++.sprow { display: grid; grid-template-columns: 120px 120px minmax(0, 1fr) auto; gap: 6px; align-items: center; }
++@media (max-width: 640px) { .sprow { grid-template-columns: 1fr 1fr auto; } .sprow input[type=text] { grid-column: 1 / 3; grid-row: 2; } }
++.packrow { display: grid; grid-template-columns: 140px 1fr; gap: 6px; align-items: center; }
++@media (max-width: 640px) { .hol { grid-template-columns: 1fr 1fr; } .packrow { grid-template-columns: 100px 1fr; } }
+ .savebar { position: sticky; bottom: 12px; display: flex; gap: 10px; align-items: center; padding: 10px 14px; border: 2px solid var(--ink); border-radius: 8px; background: var(--panel); }
+ .savebar[hidden] { display: none; }
+ .now img { width: 100%; background: #fff; border: 2px solid var(--ink); border-radius: 4px; }
+@@ -71,6 +82,7 @@ section[hidden] { display: none; }
+     <nav class="tabs" id="tabs">
+       <button data-t="screens" class="on">Screens</button>
+       <button data-t="timetable">Timetable</button>
++      <button data-t="school">School</button>
+       <button data-t="settings">Settings</button>
+       <button data-t="tasks">Tasks</button>
+       <button data-t="photos">Photos</button>
+@@ -146,6 +158,40 @@ section[hidden] { display: none; }
+         <p class="note" id="e_status"></p>
+       </section>
+ 
++      <section id="t_school" class="panel" hidden>
++        <h2>1. Class times</h2>
++        <div class="row" id="sc_make">
++          <label class="f">First class<input type="time" id="sc_first" value="08:00" style="width:auto"></label>
++          <label class="f">Classes a day<input type="text" inputmode="numeric" id="sc_n" value="8" style="width:80px"></label>
++          <label class="f">Minutes each<input type="text" inputmode="numeric" id="sc_len" value="40" style="width:80px"></label>
++          <label class="f">Break after class<input type="text" inputmode="numeric" id="sc_brk" value="4" style="width:80px"></label>
++          <label class="f">Break minutes<input type="text" inputmode="numeric" id="sc_blen" value="20" style="width:80px"></label>
++          <button class="primary" id="sc_go" style="align-self:end">Fill in the times</button>
++        </div>
++        <p class="note">This fills in the time columns below and keeps any subjects you already typed. You can change every time by hand.</p>
++
++        <h2 style="margin-top:14px">2. Subjects</h2>
++        <p class="note">Leave a box empty for a free period. You can also copy a block of cells from Excel or Google Sheets and paste it into the first box.</p>
++        <datalist id="sc_subj"></datalist>
++        <div class="scroll"><table class="sch"><thead><tr><th>Start</th><th>End</th><th>Mon</th><th>Tue</th><th>Wed</th><th>Thu</th><th>Fri</th><th>Sat</th><th></th></tr></thead><tbody id="sc_rows"></tbody></table></div>
++        <div class="row"><button id="sc_addc">+ Add class</button><button id="sc_addb">+ Add break</button></div>
++
++        <h2 style="margin-top:14px">3. What to pack</h2>
++        <p class="note">Separate things with commas. The Kindle shows the right list for each day, to tick off.</p>
++        <div class="packrow"><b>Every day</b><input type="text" id="sc_daily" placeholder="Water bottle, Lunch box, Diary"></div>
++        <div class="list" id="sc_pack"></div>
++
++        <h2 style="margin-top:14px">4. Special days (one date only)</h2>
++        <p class="note">For a half day, exam, event or working Saturday. Pick a date and it fills in that day's normal classes; then change what's different. The weekly timetable stays as it is.</p>
++        <div class="list" id="sc_sp"></div>
++        <button id="sc_adds">+ Add special day</button>
++
++        <h2 style="margin-top:14px">5. Holidays</h2>
++        <div class="list" id="sc_hol"></div>
++        <button id="sc_addh">+ Add holiday</button>
++        <p class="note">Press <b>Save to Kindle</b> when done, and tick <b>School</b> in the Screens tab. After the last class, the Kindle switches to the next school day by itself.</p>
++      </section>
++
+       <section id="t_settings" class="panel" hidden>
+         <h2>Settings</h2>
+         <label class="f">City for weather<input type="text" id="s_city" placeholder="e.g. London"></label>
+@@ -222,7 +268,7 @@ async function load() {
+   if (st.last_image) $('nowimg').src = `/img/${st.last_image}.png`;
+   $('nowimg').style.transform = st.last_image ? `rotate(${cfg.rotation === 270 ? -90 : 90}deg) scale(.75)` : '';
+   $('nowcap').textContent = st.last_screen ? `Showing: ${st.labels[st.last_screen] || st.last_screen}` : 'The Kindle has not connected yet.';
+-  drawControls(); drawPick(); drawSettings(); drawTasks(); drawPhotos(); drawTimetable();
++  drawControls(); drawPick(); drawSettings(); drawTasks(); drawPhotos(); drawTimetable(); if (!dirty) drawSchool();
+ }
+ function choice(el, opts, cur, pick) {
+   el.innerHTML = '';
+@@ -294,7 +340,7 @@ function drawSettings() {
+ $('addcal').onclick = () => { cfg.calendars.push({name: '', url: '', on: true}); mark(); drawSettings(); };
+ $('addhabit').onclick = () => { cfg.habits.push({name: 'New habit'}); mark(); drawSettings(); };
+ $('save').onclick = async () => { await api('/studio/save', cfg); dirty = false; $('savebar').hidden = true; toast('Saved. The Kindle shows it at its next refresh.'); setTimeout(load, 1500); };
+-$('discard').onclick = () => { dirty = false; $('savebar').hidden = true; cfg = clone(st.cfg); drawPick(); drawSettings(); drawTimetable(); };
++$('discard').onclick = () => { dirty = false; $('savebar').hidden = true; cfg = clone(st.cfg); drawPick(); drawSettings(); drawTimetable(); drawSchool(); };
+ 
+ const DAYS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+ function touched() { dirty = true; $('savebar').hidden = false; }
+@@ -347,6 +393,109 @@ function drawTimetable() {
+   }
+   if (st.outbox) $('e_status').append(` · ${st.outbox} waiting to send`);
+ }
++// ---- School timetable
++const sch = () => { const s = cfg.school = cfg.school || {}; s.rows = s.rows || []; s.pack = s.pack || {}; s.holidays = s.holidays || []; s.special = s.special || []; return s; };
++const mk = (type, value, set, attrs = {}) => {
++  const e = document.createElement('input'); e.type = type; e.value = value || ''; Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v));
++  e.oninput = () => { set(e.value); touched(); }; return e;
++};
++const xbtn = fn => { const b = document.createElement('button'); b.className = 'x'; b.textContent = '×'; b.setAttribute('aria-label', 'Remove'); b.onclick = () => { fn(); touched(); drawSchool(); }; return b; };
++function subjects() {
++  const m = new Map(); const add = s => { s = (s || '').trim(); if (s && !m.has(s.toLowerCase())) m.set(s.toLowerCase(), s); };
++  sch().rows.forEach(r => r.break || r.subjects.forEach(add)); sch().special.forEach(x => x.rows.forEach(r => r.break || add(r.subject)));
++  return [...m.values()].sort((a, b) => a.localeCompare(b));
++}
++function drawPack() {
++  const s = sch(), subj = subjects();
++  $('sc_subj').innerHTML = ''; subj.forEach(x => { const o = document.createElement('option'); o.value = x; $('sc_subj').appendChild(o); });
++  $('sc_pack').innerHTML = '';
++  subj.forEach(x => {
++    const key = Object.keys(s.pack).find(k => k.toLowerCase() === x.toLowerCase()) || x;
++    const r = document.createElement('div'); r.className = 'packrow'; const n = document.createElement('span'); n.textContent = x;
++    r.append(n, mk('text', s.pack[key], v => { s.pack[key] = v; }, {placeholder: 'Books or things for ' + x, 'aria-label': 'Pack for ' + x})); $('sc_pack').appendChild(r);
++  });
++}
++function drawSchool() {
++  const s = sch();
++  $('sc_rows').innerHTML = '';
++  s.rows.forEach((r, i) => {
++    const tr = document.createElement('tr'), td = (el, span) => { const c = document.createElement('td'); if (span) c.colSpan = span; c.appendChild(el); tr.appendChild(c); };
++    td(mk('time', r.start, v => r.start = v, {'aria-label': 'Start'})); td(mk('time', r.end, v => r.end = v, {'aria-label': 'End'}));
++    if (r.break) td(mk('text', r.break, v => r.break = v || 'Break', {'aria-label': 'Break name'}), 6);
++    else for (let d = 0; d < 6; d++) {
++      const e = mk('text', r.subjects[d], v => r.subjects[d] = v, {list: 'sc_subj', maxlength: 30, 'aria-label': ['Mon','Tue','Wed','Thu','Fri','Sat'][d] + ' ' + r.start});
++      e.onchange = drawPack;
++      e.onpaste = ev => {
++        const t = ev.clipboardData.getData('text'); if (!/[\t\n]/.test(t.trim())) return;
++        ev.preventDefault();
++        const target = s.rows.slice(i).filter(x => !x.break);
++        t.replace(/\r/g, '').replace(/\n+$/, '').split('\n').forEach((line, a) => target[a] && line.split('\t').forEach((v, b) => { if (d + b < 6) target[a].subjects[d + b] = v.trim().slice(0, 30); }));
++        touched(); drawSchool();
++      };
++      td(e);
++    }
++    td(xbtn(() => s.rows.splice(i, 1))); $('sc_rows').appendChild(tr);
++  });
++  bind('sc_daily', () => s.daily, v => s.daily = v);
++  drawPack();
++  drawSpecial();
++  $('sc_hol').innerHTML = '';
++  s.holidays.forEach((h, i) => {
++    const r = document.createElement('div'); r.className = 'hol';
++    const lab = (t, el) => { const l = document.createElement('label'); l.className = 'f'; l.append(t, el); return l; };
++    r.append(lab('First day', mk('date', h.from, v => h.from = v)), lab('Last day (optional)', mk('date', h.to, v => h.to = v)), lab('Name', mk('text', h.name, v => h.name = v, {placeholder: 'e.g. Winter break'})), xbtn(() => s.holidays.splice(i, 1)));
++    $('sc_hol').appendChild(r);
++  });
++}
++const WD = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
++const dayRows = d => sch().rows.map(r => ({start: r.start, end: r.end, break: r.break || '', subject: r.break ? '' : (r.subjects[d] || '')}));
++function drawSpecial() {
++  const s = sch(); $('sc_sp').innerHTML = '';
++  s.special.forEach((x, i) => {
++    const box = document.createElement('div'); box.className = 'spday';
++    const lab = (t, el) => { const l = document.createElement('label'); l.className = 'f'; l.append(t, el); return l; };
++    const date = mk('date', x.date, v => x.date = v);
++    date.onchange = () => {
++      if (s.special.some(y => y !== x && y.date === x.date && x.date)) toast('That date already has a special day. The last one in the list is used.');
++      if (x.date && !x.rows.length) { x.rows = dayRows((new Date(x.date + 'T12:00').getDay() + 6) % 7); drawSchool(); }
++    };
++    const top = document.createElement('div'); top.className = 'hol';
++    const from = document.createElement('select'); from.style.cssText = 'width:100%;min-width:0;font:14px var(--sans);padding:7px;border:1.5px solid var(--rule);border-radius:6px;background:var(--paper);color:var(--ink)';
++    from.append(new Option('Choose…', '')); WD.forEach((n, d) => from.append(new Option(n + "'s classes", d)));
++    from.onchange = () => { if (from.value === '') return; x.rows = dayRows(+from.value); touched(); drawSchool(); };
++    top.append(lab('Date', date), lab('Fill in from', from), lab('Name shown on the Kindle', mk('text', x.name, v => x.name = v, {placeholder: 'e.g. Half day'})), xbtn(() => s.special.splice(i, 1)));
++    box.appendChild(top);
++    x.rows.forEach((r, k) => {
++      const e = document.createElement('div'); e.className = 'sprow';
++      const n = r.break ? mk('text', r.break, v => r.break = v || 'Break', {'aria-label': 'Break name'}) : mk('text', r.subject, v => r.subject = v, {list: 'sc_subj', maxlength: 30, placeholder: 'Free', 'aria-label': 'Subject at ' + r.start});
++      if (!r.break) n.onchange = drawPack;
++      e.append(mk('time', r.start, v => r.start = v, {'aria-label': 'Start'}), mk('time', r.end, v => r.end = v, {'aria-label': 'End'}), n, xbtn(() => x.rows.splice(k, 1)));
++      box.appendChild(e);
++    });
++    const btns = document.createElement('div'); btns.className = 'row';
++    [['+ Class', ''], ['+ Break', 'Break']].forEach(([t, br]) => { const b = document.createElement('button'); b.textContent = t; b.onclick = () => { const l = x.rows[x.rows.length - 1], a = l ? (l.end || plus(l.start, 40)) : '08:00'; x.rows.push({start: a, end: plus(a, br ? 20 : 40), break: br, subject: ''}); touched(); drawSchool(); }; btns.appendChild(b); });
++    box.appendChild(btns); $('sc_sp').appendChild(box);
++  });
++}
++$('sc_adds').onclick = () => { sch().special.push({date: '', name: '', rows: []}); touched(); drawSchool(); };
++const plus = (t, m) => { const [h, n] = (t || '08:00').split(':').map(Number), x = Math.min(h * 60 + n + m, 1439); return String(Math.floor(x / 60)).padStart(2, '0') + ':' + String(x % 60).padStart(2, '0'); };
++$('sc_go').onclick = () => {
++  const s = sch(), num = (id, lo, hi, def) => { const v = parseInt($(id).value); return isNaN(v) ? def : Math.max(lo, Math.min(hi, v)); };
++  const n = num('sc_n', 1, 12, 8), len = num('sc_len', 10, 180, 40), brk = num('sc_brk', 0, 12, 0), bl = num('sc_blen', 0, 120, 0);
++  const old = s.rows.filter(r => !r.break).map(r => r.subjects), name = (s.rows.find(r => r.break) || {}).break || 'Break';
++  if (old.slice(n).some(x => x.some(Boolean)) && !confirm('This removes the subjects after class ' + n + '. Continue?')) return;
++  let t = $('sc_first').value || '08:00'; s.rows = [];
++  for (let k = 0; k < n; k++) {
++    s.rows.push({start: t, end: plus(t, len), break: '', subjects: old[k] || ['', '', '', '', '', '']}); t = plus(t, len);
++    if (k + 1 === brk && bl && brk < n) { s.rows.push({start: t, end: plus(t, bl), break: name, subjects: []}); t = plus(t, bl); }
++  }
++  touched(); drawSchool();
++};
++const addRow = brk => { const s = sch(), last = s.rows[s.rows.length - 1], t = last ? (last.end || plus(last.start, 40)) : '08:00'; s.rows.push({start: t, end: plus(t, brk ? 20 : 40), break: brk ? 'Break' : '', subjects: ['', '', '', '', '', '']}); touched(); drawSchool(); };
++$('sc_addc').onclick = () => addRow(false);
++$('sc_addb').onclick = () => addRow(true);
++$('sc_addh').onclick = () => { sch().holidays.push({from: '', to: '', name: ''}); touched(); drawSchool(); };
++
+ function drawTelegram(live) {
+   const g = st.telegram || {}, chats = g.chats || [], pending = g.pending || [];
+   if (document.activeElement?.closest?.('#g_form') == null) $('g_sum').value = g.summary_time || '';
