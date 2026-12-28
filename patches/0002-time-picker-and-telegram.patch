@@ -1,0 +1,588 @@
+diff --git a/.claude/skills/kindle-trmnl/SKILL.md b/.claude/skills/kindle-trmnl/SKILL.md
+index d17f8fe3d7664c9b545b85b944e2182db799bd51..e7feec462a540be356218d3912a7999b88cdc291 100644
+--- a/.claude/skills/kindle-trmnl/SKILL.md
++++ b/.claude/skills/kindle-trmnl/SKILL.md
+@@ -89,6 +89,8 @@ Calendars: Google Calendar on a computer > Settings > the calendar > "Integrate
+ 
+ Timetable ("My Day" screen, for a child): the studio's Timetable tab holds the weekly plan (time, task, weekdays), the child's name, today's progress, and Gmail updates. Email goes out through the parent's own Gmail with a Google App password (myaccount.google.com/apppasswords) that the parent types into the studio themselves; never ask for it or type it for them. It emails a minute after each tick (cancelled if unticked), when the child adds a task with "+", and a daily summary at the set time. Config: `timetable`, `kid_name`, `email` in `server/config.json`; daily ticks live in `state.json` (`tt_log`, `tt_extra`).
+ 
++Telegram (same tab): the parent creates a bot with @BotFather, pastes its token into the studio themselves (never ask for it or type it for them), presses Start in the bot's chat, then Allow in the studio. Allowed chats get tick messages and the daily summary, and can add tasks ("17:30 Piano practice", "tomorrow 08:00 Pack bag", "list", "undo"; in groups use /add, /list, /undo). It uses long polling, so only one server may run with a given token. `TG_API` overrides the API address for tests.
++
+ On the Kindle: tap a left button to switch screens, tap the top bar for Controls, tap a task or habit box to tick it, "+" on Today adds a task with the Kindle keyboard. Hold anywhere to close the dashboard.
+ 
+ ## Optional: Stats screen (Instagram followers, YouTube subscribers)
+diff --git a/kindle/trmnl.koplugin/main.lua b/kindle/trmnl.koplugin/main.lua
+index b5e00556b9baed1957343bed570fb14c8b99d2ed..2d8006e6f217aec7d4f962f7528a9b41d939c12a 100644
+--- a/kindle/trmnl.koplugin/main.lua
++++ b/kindle/trmnl.koplugin/main.lua
+@@ -856,7 +856,12 @@ function TrmnlDisplay:handleTap(ges)
+                     local text = dialog:getInputText()
+                     UIManager:close(dialog)
+                     if text and text ~= "" then
+-                        self:sendAction({ a = zone.act or "add", text = text })
++                        local params = { a = zone.act or "add", text = text }
++                        if zone.ask == "time" then
++                            self:askTime(text, params)
++                        else
++                            self:sendAction(params)
++                        end
+                     end
+                 end },
+             }},
+@@ -872,6 +877,31 @@ function TrmnlDisplay:handleTap(ges)
+     self:sendAction(params)
+ end
+ 
++-- Second step of adding a timetable task: pick a time (or none), then send it. Cancel adds nothing.
++function TrmnlDisplay:askTime(title, params)
++    local DateTimeWidget = require("ui/widget/datetimewidget")
++    UIManager:show(DateTimeWidget:new{
++        title_text = _("What time?"),
++        info_text = title,
++        hour = (tonumber(os.date("%H")) + 1) % 24,
++        min = 0,
++        min_max = 55,
++        min_step = 5,
++        min_hold_step = 15,
++        ok_text = _("Set time"),
++        cancel_text = _("Cancel"),
++        extra_text = _("No time"),
++        extra_callback = function(widget)
++            widget:onClose()
++            self:sendAction(params)
++        end,
++        callback = function(t)
++            params.time = string.format("%02d:%02d", t.hour, t.min)
++            UIManager:nextTick(function() self:sendAction(params) end)  -- after the picker has closed
++        end,
++    })
++end
++
+ function TrmnlDisplay:sendAction(params)
+     local parts = {}
+     for k, v in pairs(params) do
+diff --git a/server/server.py b/server/server.py
+index acc849da0a8722db20290a0944cce6796c46ca35..914bafdcf5b39f586bbe846116a14a2481d4d315 100644
+--- a/server/server.py
++++ b/server/server.py
+@@ -6,7 +6,7 @@ Runs on any computer or an Android phone (Termux). Needs Python 3.9+ and Pillow.
+   GET  /kindle/act?...       taps from the Kindle (tick a task or habit, switch screen, controls)
+   GET  /studio?k=<token>     the website: pick screens, edit settings, preview, controls, photos
+ """
+-import hashlib, io, json, os, random, re, secrets, sys, threading, time, urllib.parse, urllib.request
++import hashlib, io, json, os, random, re, secrets, sys, threading, time, urllib.error, urllib.parse, urllib.request
+ from datetime import date, datetime, timedelta, timezone
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+@@ -42,6 +42,8 @@ DEFAULT_CFG = {
+     ],
+     # Gmail updates. app_password is a Google "App password" the parent creates; it never leaves this computer.
+     "email": {"to": "", "from": "", "app_password": "", "on_tick": True, "summary_time": "20:30"},
++    # Telegram bot: same updates, and approved chats can add tasks. The parent pastes the token in the studio.
++    "telegram": {"token": "", "bot": "", "chats": [], "on_tick": True, "summary_time": "20:30"},
+ }
+ 
+ 
+@@ -60,7 +62,8 @@ if not CFG["studio_token"]:
+ S = load_json(STATE_PATH, {})
+ for k, v in {"pin": None, "idx": -1, "tasks": [], "habit_log": {}, "events": [], "weather": {}, "news": [],
+              "quote": {}, "photo_i": 0, "next_id": 1,
+-             "tt_log": {}, "tt_extra": {}, "outbox": [], "email_status": {}}.items():
++             "tt_log": {}, "tt_extra": {}, "outbox": [], "email_status": {},
++             "tg_pending": [], "tg_last": {}, "tg_error": ""}.items():
+     S.setdefault(k, v)
+ 
+ 
+@@ -638,7 +641,7 @@ def draw_timetable():
+     items, done = tt_items(), tt_done()
+     n_done = sum(1 for t in items if t["id"] in done)
+     c.chip((int(c.header_right) - 54, 14, int(c.header_right) - 16, 42), "+", size=20, a="input",
+-           prompt="New task for today", act="tt_add")
++           prompt="New task for today", act="tt_add", ask="time")
+     # progress bar
+     y = HEAD + 12
+     lab = f"{n_done} of {len(items)} done" if items else "Nothing planned"
+@@ -711,26 +714,38 @@ def tt_toggle(item_id, day_iso, source="kindle"):
+         S["outbox"] = [m for m in S["outbox"] if m.get("check") != [day_iso, item_id]]
+         return True
+     log[item_id] = now().strftime("%H:%M")
+-    if email_ready() and day_iso == today().isoformat():
+-        S["outbox"].append({"kind": "tick", "check": [day_iso, item_id], "due": (now() + timedelta(seconds=60)).isoformat(),
+-                            "tries": 0})
++    if day_iso == today().isoformat():
++        queue("tick", due=now() + timedelta(seconds=60), check=[day_iso, item_id])
+     return True
+ 
+ 
+-def email_ready():
++def email_setup():
+     em = CFG.get("email") or {}
+-    return bool(em.get("from") and em.get("app_password") and em.get("on_tick", True))
++    return bool(em.get("from") and em.get("app_password"))
+ 
+ 
+-def tt_add(text, day_iso=None, source="kindle"):
++def queue(kind, due=None, only=None, **info):
++    """Queue an update for Gmail and for each approved Telegram chat. `only` limits it to "email" or "tg"."""
++    m = {"kind": kind, "due": (due or now()).isoformat(), "tries": 0, **info}
++    if only != "tg" and email_setup() and (kind == "summary" or CFG["email"].get("on_tick", True)):
++        S["outbox"].append({**m, "via": "email"})
++    if only != "email" and tg().get("token") and (kind == "summary" or tg().get("on_tick", True)):
++        S["outbox"] += [{**m, "via": "tg", "chat": c["id"]} for c in tg().get("chats", [])]
++
++
++def tt_add(text, day_iso=None, source="kindle", at=""):
++    """Add a one-off task. `at` is "HH:MM", or empty for any time."""
+     text = " ".join(str(text).split())[:80]
+     if not text:
+         return False
++    at = str(at or "")
++    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", at):
++        at = ""
+     day_iso = day_iso or today().isoformat()
+-    S["tt_extra"].setdefault(day_iso, []).append({"id": f"x{S['next_id']}", "time": "", "name": text, "by": source})
++    S["tt_extra"].setdefault(day_iso, []).append({"id": f"x{S['next_id']}", "time": at, "name": text, "by": source})
+     S["next_id"] += 1
+-    if source == "kindle" and email_ready():
+-        S["outbox"].append({"kind": "added", "name": text, "due": now().isoformat(), "tries": 0})
++    if source == "kindle":
++        queue("added", name=text, time=at)
+     return True
+ 
+ 
+@@ -762,7 +777,8 @@ def build_email(m):
+             subj = f"🌟 {who} finished everything today! ({n}/{len(items)})"
+         return subj, f"{who} ticked \"{t['name']}\" at {done[item_id]}.\n\n" + tt_summary_text(date.fromisoformat(day_iso))
+     if m["kind"] == "added":
+-        return f"➕ {who} added a task: {m['name']}", f"{who} added \"{m['name']}\" to today's timetable on the Kindle.\n\n" + tt_summary_text()
++        at = f" at {m['time']}" if m.get("time") else ""
++        return f"➕ {who} added a task: {m['name']}{at}", f"{who} added \"{m['name']}\"{at} to today's timetable on the Kindle.\n\n" + tt_summary_text()
+     if m["kind"] == "summary":
+         items, done = tt_items(date.fromisoformat(m["day"])), tt_done(date.fromisoformat(m["day"]))
+         n = sum(1 for x in items if x["id"] in done)
+@@ -788,35 +804,222 @@ def send_gmail(subject, body):
+         s.send_message(msg)
+ 
+ 
++# ---------------------------------------------------------------- Telegram: updates out, tasks in
++TG_API = os.environ.get("TG_API", "https://api.telegram.org")
++TG_HELP = ("Send me a task and I'll put it on the Kindle:\n\n"
++           "17:30 Piano practice\n5:30pm Piano practice\nCall grandma\ntomorrow 08:00 Pack swimming bag\n\n"
++           "Send several lines to add several tasks.\n"
++           "list - today's tasks and what's done\nlist tomorrow - tomorrow's tasks\nundo - remove the last task you added\n\n"
++           "In a group, start with a command: /add 17:30 Piano practice, /list or /undo.")
++
++
++class TgError(Exception):
++    def __init__(self, code, msg):
++        super().__init__(msg)
++        self.code = code
++
++
++def tg():
++    with LOCK:  # render() swaps CFG for a moment
++        return CFG.get("telegram") or {}
++
++
++def tg_call(method, token=None, timeout=30, **params):
++    req = urllib.request.Request(f"{TG_API}/bot{token or tg().get('token', '')}/{method}", data=json.dumps(params).encode(),
++                                 headers={"Content-Type": "application/json"})
++    try:
++        return json.loads(urllib.request.urlopen(req, timeout=timeout).read())["result"]
++    except urllib.error.HTTPError as e:
++        try:
++            msg = json.loads(e.read()).get("description") or str(e)
++        except Exception:
++            msg = str(e)
++        if e.code in (401, 404):
++            msg = "Telegram doesn't recognise this token. Copy it again from @BotFather."
++        elif e.code == 409:
++            msg = "Another server is using this bot. Run the dashboard server in one place only."
++        raise TgError(e.code, msg) from None
++
++
++def tg_day_text(day=None):
++    day = day or today()
++    items, done = tt_items(day), tt_done(day)
++    if not items:
++        return f"Nothing planned for {day.strftime('%A %d %B')}."
++    n = sum(1 for t in items if t["id"] in done)
++    who = f"{kid()}'s day" if kid() else "My Day"
++    head = f"📋 {who}, {day.strftime('%a %d %b')}: {n} of {len(items)} done"
++    return head + "\n\n" + "\n".join(
++        ("✅ " if t["id"] in done else "⬜ ") + (f"{t['time']} " if t.get("time") else "") + t["name"]
++        + (f" (done {done[t['id']]})" if t["id"] in done else "") for t in items)
++
++
++def build_tg(m):
++    """Message text for an outbox entry, or None if it no longer applies."""
++    if m["kind"] == "summary":
++        return tg_day_text(date.fromisoformat(m["day"]))
++    built = build_email(m)
++    if not built:
++        return None
++    return built[0] + (f"\nTicked at {tt_done(date.fromisoformat(m['check'][0]))[m['check'][1]]}" if m["kind"] == "tick" else "")
++
++
++TG_TIME = r"(?:at\s+)?(?:(\d{1,2}):(\d{2})\s*(am|pm)?|(\d{1,2})(?:\.(\d{2}))?\s*(am|pm))"
++
++
++def tg_parse(line, base):
++    """'tomorrow 5:30pm Piano' -> (day, "17:30", "Piano"). The day and time may come first or last; both are optional."""
++    day, at, text = None, "", " ".join(line.split())
++    for _ in range(2):
++        if day is None:
++            m = re.match(r"(today|tomorrow)\b[\s,:-]*", text, re.I) or re.search(r"[\s,]+(today|tomorrow)$", text, re.I)
++            if m:
++                day = base + timedelta(days=m[1].lower() == "tomorrow")
++                text = (text[:m.start()] + text[m.end():]).strip()
++        if not at:
++            m = re.match(TG_TIME + r"(?=[\s,-]|$)[\s,-]*", text, re.I) or re.search(r"[\s,]+" + TG_TIME + "$", text, re.I)
++            if m:
++                h, mi, ap = int(m[1] or m[4]), int(m[2] or m[5] or 0), (m[3] or m[6] or "").lower()
++                if mi < 60 and (1 <= h <= 12 if ap else h < 24):
++                    at = f"{h % 12 + 12 * (ap == 'pm') if ap else h:02d}:{mi:02d}"
++                    text = (text[:m.start()] + text[m.end():]).strip()
++    return day or base, at, text
++
++
++def tg_reply(text, chat, base):
++    """Handle one message from an approved chat and return the answer."""
++    text = text.strip()
++    cmd = re.match(r"/(\w+)(?:@\w+)?\s*", text)
++    word = cmd[1].lower() if cmd else ""
++    if cmd:
++        text = text[cmd.end():].strip()
++        if word not in ("add", "list", "undo"):
++            return TG_HELP
++    low = text.lower().strip(" .!?")
++    if word == "list" or (not cmd and low in ("list", "list today", "list tomorrow")):
++        return tg_day_text(today() + timedelta(days="tomorrow" in low))
++    if word == "undo" or (not cmd and low == "undo"):
++        with LOCK:
++            day, tid = S["tg_last"].pop(chat, ("", ""))
++            t = next((t for t in S["tt_extra"].get(day, []) if t["id"] == tid), None)
++            if not t:
++                return "Nothing to undo."
++            S["tt_extra"][day].remove(t)
++            S["tt_log"].get(day, {}).pop(tid, None)
++        return f"Removed: {t['name']}"
++    if not text or (not cmd and low in ("hi", "hello", "hey", "help", "ok", "okay", "thanks", "thank you")):
++        return TG_HELP
++    out = []
++    for line in [x for x in text.splitlines() if x.strip()][:15]:
++        day, at, name = tg_parse(line, base)
++        if not name:
++            out.append(f"What's the task? I only got a day or time from \"{line.strip()[:40]}\".")
++        elif day < today():
++            out.append(f"Not added, this reached me too late: {name[:80]}")
++        else:
++            with LOCK:
++                tt_add(name, day.isoformat(), source="telegram", at=at)
++                t = S["tt_extra"][day.isoformat()][-1]
++                S["tg_last"][chat] = [day.isoformat(), t["id"]]
++                if S.get("last_screen") == "timetable" and day == today():
++                    S["pin"] = "timetable"
++            when = "today" if day == today() else ("tomorrow" if day == today() + timedelta(days=1) else day.strftime("%A"))
++            out.append(f"➕ Added for {when}{f' at {at}' if at else ''}: {t['name']}")
++    return "\n".join(out)
++
++
++def tg_handle(update):
++    msg = update.get("message") or {}
++    c, text = msg.get("chat") or {}, msg.get("text") or ""
++    if not c.get("id"):
++        return
++    chat = str(c["id"])
++    if chat not in [x["id"] for x in tg().get("chats", [])]:
++        name = c.get("title") or " ".join(x for x in (c.get("first_name"), c.get("last_name")) if x) or "Unknown"
++        if c.get("username"):
++            name += f" (@{c['username']})"
++        with LOCK:
++            new = chat not in [x["id"] for x in S["tg_pending"]]
++            if new:
++                S["tg_pending"] = (S["tg_pending"] + [{"id": chat, "name": name[:60], "group": c.get("type") != "private"}])[-5:]
++        if new:
++            tg_call("sendMessage", chat_id=chat, text="Almost done. Open the Kindle studio, go to Timetable > Telegram, and tap Allow next to your name.")
++        return
++    if text:
++        sent = datetime.fromtimestamp(msg.get("date") or time.time()).date()
++        tg_call("sendMessage", chat_id=chat, text=tg_reply(text, chat, sent)[:4000])
++
++
++def tg_poller():
++    """Waits for Telegram messages (long polling, so nothing on the home network is opened to the internet)."""
++    while True:
++        token = tg().get("token")
++        if not token:
++            time.sleep(3)
++            continue
++        try:
++            ups = tg_call(f"getUpdates?timeout=25&limit=20&allowed_updates=%5B%22message%22%5D&offset={S.get('tg_offset', 0)}",
++                          token=token, timeout=40)
++            if S.get("tg_error"):
++                S["tg_error"] = ""
++        except Exception as e:
++            err = str(e)[:200]
++            if S.get("tg_error") != err:
++                print("telegram:", err, flush=True)
++            S["tg_error"] = err
++            time.sleep(15)
++            continue
++        if token != tg().get("token"):
++            continue  # the bot was changed while waiting
++        for u in ups:
++            with LOCK:
++                S["tg_offset"] = u["update_id"] + 1
++            try:
++                tg_handle(u)
++            except Exception as e:
++                print("telegram message:", str(e)[:200], flush=True)
++        if ups:
++            save()
++
++
+ def mailer():
+-    """Sends queued emails and the evening summary. Failed sends retry every 5 minutes, up to 12 times."""
++    """Sends queued updates (Gmail and Telegram) and the evening summary. Failed sends retry every 5 minutes, up to 12 times."""
+     while True:
+         try:
+             with LOCK:
+-                em = CFG.get("email") or {}
+-                st = (em.get("summary_time") or "").strip()
+                 tdy = today().isoformat()
+-                if re.fullmatch(r"\d\d:\d\d", st) and now().strftime("%H:%M") >= st and S.get("tt_summary_sent") != tdy:
+-                    S["tt_summary_sent"] = tdy
+-                    if tt_items():
+-                        S["outbox"].append({"kind": "summary", "day": tdy, "due": now().isoformat(), "tries": 0})
++                for via, conf, ready, mark in (("email", CFG.get("email") or {}, email_setup(), "tt_summary_sent"),
++                                               ("tg", tg(), bool(tg().get("token") and tg().get("chats")), "tg_summary_sent")):
++                    st = (conf.get("summary_time") or "").strip()
++                    if ready and re.fullmatch(r"\d\d:\d\d", st) and now().strftime("%H:%M") >= st and S.get(mark) != tdy:
++                        S[mark] = tdy
++                        if tt_items():
++                            queue("summary", only=via, day=tdy)
+                 due = [m for m in S["outbox"] if m["due"] <= now().isoformat()]
+             for m in due:
++                is_tg = m.get("via") == "tg"
+                 with LOCK:
+-                    built = build_email(m)
++                    if is_tg:  # dropped if the chat was removed meanwhile
++                        built = build_tg(m) if m["chat"] in [c["id"] for c in tg().get("chats", [])] and tg().get("token") else None
++                    else:
++                        built = build_email(m) if email_setup() else None
+                 if built:
+                     try:
+-                        send_gmail(*built)
+-                        with LOCK:
+-                            S["email_status"] = {"ok": True, "at": now().isoformat(), "subject": built[0]}
++                        if is_tg:
++                            tg_call("sendMessage", chat_id=m["chat"], text=built[:4000])
++                        else:
++                            send_gmail(*built)
++                            with LOCK:
++                                S["email_status"] = {"ok": True, "at": now().isoformat(), "subject": built[0]}
+                     except Exception as e:
+                         with LOCK:
+-                            S["email_status"] = {"ok": False, "at": now().isoformat(), "error": str(e)[:200]}
++                            if not is_tg:
++                                S["email_status"] = {"ok": False, "at": now().isoformat(), "error": str(e)[:200]}
+                             m["tries"] += 1
+-                            if m["tries"] < 12:
++                            if m["tries"] < 12 and getattr(e, "code", 0) not in (400, 403):  # 403: they blocked the bot
+                                 m["due"] = (now() + timedelta(minutes=5)).isoformat()
+                                 continue
+-                        print("email failed:", e, flush=True)
++                        print("telegram failed:" if is_tg else "email failed:", e, flush=True)
+                 with LOCK:
+                     S["outbox"] = [x for x in S["outbox"] if x is not m]
+             if due:
+@@ -1194,7 +1397,7 @@ def do_action(q):
+             tt_toggle(q.get("id", ""), today().isoformat())
+             S["pin"] = "timetable"
+         elif a == "tt_add" and q.get("text", "").strip():
+-            tt_add(q["text"], source=q.get("src", "kindle"))
++            tt_add(q["text"], source=q.get("src", "kindle"), at=q.get("time"))
+             S["pin"] = "timetable"
+         elif a == "habit" and q.get("name") in [h["name"] for h in CFG.get("habits", [])]:
+             day = q.get("day") or today().isoformat()
+@@ -1379,6 +1582,8 @@ class Handler(BaseHTTPRequestHandler):
+                               "tt_today": {"items": tt_items(), "done": tt_done()},
+                               "email": {**{k: v for k, v in (CFG.get("email") or {}).items() if k != "app_password"},
+                                         "has_password": bool((CFG.get("email") or {}).get("app_password"))},
++                              "telegram": {**{k: v for k, v in tg().items() if k != "token"}, "has_token": bool(tg().get("token")),
++                                           "pending": S["tg_pending"], "error": S.get("tg_error", "")},
+                               "email_status": S.get("email_status"), "outbox": len(S["outbox"]),
+                               "labels": LABELS, "battery": S.get("battery"), "last_seen": S.get("last_seen"),
+                               "last_screen": S.get("last_screen"), "last_image": S.get("last_image"),
+@@ -1465,6 +1670,56 @@ class Handler(BaseHTTPRequestHandler):
+                 CFG["email"] = em
+                 save_cfg()
+             return self.send({"ok": True})
++        if u.path == "/studio/telegram":
++            t = {"chats": [], **tg()}
++            token = "".join(str(body.get("token") or "").split())
++            if token and token != t.get("token"):
++                if not re.fullmatch(r"\d+:[\w-]{20,}", token):
++                    return self.send({"ok": False, "error": "That doesn't look like a bot token. It looks like 123456789:ABC..."})
++                try:
++                    t["bot"] = tg_call("getMe", token=token, timeout=15).get("username", "")
++                except Exception as e:
++                    return self.send({"ok": False, "error": str(e)[:300]})
++                t["token"] = token
++                with LOCK:
++                    S["tg_offset"], S["tg_pending"], S["tg_error"] = 0, [], ""
++            if body.get("forget_token"):
++                t.update(token="", bot="", chats=[])
++                with LOCK:
++                    S["tg_pending"], S["tg_error"] = [], ""
++            if "on_tick" in body:
++                t["on_tick"] = bool(body["on_tick"])
++            if "summary_time" in body:
++                stime = str(body["summary_time"]).strip()
++                t["summary_time"] = stime if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", stime) else ""
++            hello = None
++            with LOCK:
++                if body.get("allow"):
++                    hello = next((p for p in S["tg_pending"] if p["id"] == str(body["allow"])), None)
++                    if hello:
++                        t["chats"] = [c for c in t["chats"] if c["id"] != hello["id"]] + [hello]
++                if body.get("remove"):
++                    t["chats"] = [c for c in t["chats"] if c["id"] != str(body["remove"])]
++                gone = {str(body.get("allow")), str(body.get("ignore"))}
++                S["tg_pending"] = [p for p in S["tg_pending"] if p["id"] not in gone]
++                CFG["telegram"] = t
++                save_cfg()
++            save()
++            if hello:
++                try:
++                    tg_call("sendMessage", chat_id=hello["id"], text="You're connected! " + TG_HELP, timeout=15)
++                except Exception as e:
++                    return self.send({"ok": True, "warning": str(e)[:300]})
++            return self.send({"ok": True})
++        if u.path == "/studio/telegram_test":
++            if not (tg().get("token") and tg().get("chats")):
++                return self.send({"ok": False, "error": "Save the token and allow at least one person first."})
++            try:
++                for c in tg()["chats"]:
++                    tg_call("sendMessage", chat_id=c["id"], text="Test from the Kindle timetable.\n\n" + tg_day_text()[:3900], timeout=15)
++                return self.send({"ok": True})
++            except Exception as e:
++                return self.send({"ok": False, "error": str(e)[:300]})
+         if u.path == "/studio/email_test":
+             try:
+                 with LOCK:
+@@ -1483,7 +1738,7 @@ class Handler(BaseHTTPRequestHandler):
+             with LOCK:
+                 day = today().isoformat()
+                 if body.get("add"):
+-                    tt_add(body["add"], day, source="studio")
++                    tt_add(body["add"], day, source="studio", at=body.get("time"))
+                 if body.get("toggle"):
+                     tt_toggle(body["toggle"], day, source="studio")
+                 if body.get("remove"):
+@@ -1514,5 +1769,6 @@ if __name__ == "__main__":
+     save_cfg()
+     threading.Thread(target=refresher, daemon=True).start()
+     threading.Thread(target=mailer, daemon=True).start()
++    threading.Thread(target=tg_poller, daemon=True).start()
+     print(f"Kindle dashboard on port {CFG['port']}  studio: /studio?k={CFG['studio_token']}", flush=True)
+     ThreadingHTTPServer(("0.0.0.0", CFG["port"]), Handler).serve_forever()
+diff --git a/server/studio.html b/server/studio.html
+index 0daba7ba668623bd1ac8005c406baf9051c896f1..58ba11ff7c7b6e87e5f61aa7d111aade94f78a89 100644
+--- a/server/studio.html
++++ b/server/studio.html
+@@ -107,7 +107,7 @@ section[hidden] { display: none; }
+         <h2>Today on the Kindle</h2>
+         <p class="note" id="tt_sum"></p>
+         <div class="prog" id="tt_today"></div>
+-        <div class="row"><input type="text" id="tt_once" placeholder="Add a task just for today" style="flex:1"><button class="primary" id="tt_addonce">Add for today</button></div>
++        <div class="row"><input type="text" id="tt_once" placeholder="Add a task just for today" style="flex:1"><input type="time" id="tt_oncetime" aria-label="Time (optional)" title="Time (optional)" style="width:auto"><button class="primary" id="tt_addonce">Add for today</button></div>
+ 
+         <h2 style="margin-top:14px">Weekly timetable</h2>
+         <label class="f">Child's name (shown as "…'s Day" and in emails)<input type="text" id="s_kid" placeholder="e.g. Aarav"></label>
+@@ -115,6 +115,24 @@ section[hidden] { display: none; }
+         <div class="list" id="s_tt"></div>
+         <button id="addtt">+ Add task</button>
+ 
++        <h2 style="margin-top:14px">Telegram: updates on your phone, and add tasks from anywhere</h2>
++        <ol class="note" style="padding-left:20px; display:grid; gap:4px">
++          <li>In Telegram, open <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a> (blue tick) and send <b>/newbot</b>.</li>
++          <li>Send any name, e.g. <b>My Day</b>, then a username ending in <b>bot</b>, e.g. <b>ourfamily_myday_bot</b>.</li>
++          <li>BotFather replies with a token like <b>123456789:ABC…</b>. Copy it, paste it below and press <b>Save Telegram settings</b>. Keep it secret: anyone who has it controls the bot.</li>
++          <li id="g_step4">Open your new bot in Telegram and press <b>Start</b>.</li>
++          <li>Your name appears below within a few seconds. Press <b>Allow</b>. The other parent can do steps 4 and 5 too.</li>
++        </ol>
++        <div class="two" id="g_form">
++          <label class="f">Bot token<input type="password" id="g_token" autocomplete="off"></label>
++          <label class="f">Daily summary at (empty = none)<input type="time" id="g_sum"></label>
++        </div>
++        <label class="row" style="font-size:14px"><input type="checkbox" id="g_tick"> Message me each time a task is ticked, or added on the Kindle</label>
++        <div class="row"><button class="go" id="g_save">Save Telegram settings</button><button id="g_test">Send test message</button><button id="g_forget">Disconnect bot</button></div>
++        <p class="note" id="g_status"></p>
++        <div class="list" id="g_chats"></div>
++        <p class="note">Once allowed, send the bot a task: <b>17:30 Piano practice</b>, <b>Call grandma</b> or <b>tomorrow 08:00 Pack swimming bag</b>. Send <b>list</b> to see the day, <b>undo</b> to remove your last task. Messages pass through Telegram's servers.</p>
++
+         <h2 style="margin-top:14px">Email updates (Gmail)</h2>
+         <p class="note">Emails come from your own Gmail. Google needs an <b>App password</b> for this, not your normal password: turn on 2-Step Verification, then go to <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a>, create one called "Kindle" and paste the 16 letters below. It is stored only on this computer.</p>
+         <div class="two">
+@@ -319,7 +337,8 @@ function drawTimetable() {
+     $('e_tick').checked = em.on_tick !== false;
+     $('e_pw').placeholder = em.has_password ? 'saved (type to replace)' : 'xxxx xxxx xxxx xxxx';
+   }
+-  const es = st.email_status;
++  drawTelegram();
++  const es = em.has_password ? st.email_status : null;
+   $('e_status').innerHTML = '';
+   if (es && es.at) {
+     const s = document.createElement('span'); s.className = es.ok ? 'ok' : 'bad';
+@@ -328,8 +347,48 @@ function drawTimetable() {
+   }
+   if (st.outbox) $('e_status').append(` · ${st.outbox} waiting to send`);
+ }
++function drawTelegram(live) {
++  const g = st.telegram || {}, chats = g.chats || [], pending = g.pending || [];
++  if (document.activeElement?.closest?.('#g_form') == null) $('g_sum').value = g.summary_time || '';
++  if (!live) $('g_tick').checked = g.on_tick !== false;
++  $('g_token').placeholder = g.has_token ? 'saved (paste to replace)' : '123456789:ABC…';
++  $('g_step4').innerHTML = 'Open your new bot in Telegram and press <b>Start</b>.';
++  if (g.bot) {
++    const a = document.createElement('a'); a.href = 'https://t.me/' + encodeURIComponent(g.bot); a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'Open @' + g.bot;
++    $('g_step4').append(' ', a);
++  }
++  const s = $('g_status'); s.className = 'note';
++  if (!g.has_token) s.textContent = 'Not connected yet.';
++  else if (g.error) { s.textContent = 'Telegram problem: ' + g.error; s.className = 'note bad'; }
++  else if (!chats.length && !pending.length) s.textContent = `Connected to @${g.bot}. Now press Start in the bot's chat; waiting for your message…`;
++  else { s.textContent = `Connected to @${g.bot}.`; s.className = 'note ok'; }
++  $('g_chats').innerHTML = '';
++  const row = (label, btns) => {
++    const r = document.createElement('div'); r.className = 'item';
++    const n = document.createElement('span'); n.textContent = label; r.appendChild(n);
++    const b = document.createElement('div'); b.className = 'row'; r.appendChild(b);
++    btns.forEach(([t, cls, body, msg]) => {
++      const x = document.createElement('button'); x.textContent = t; x.className = cls;
++      x.onclick = async () => { const res = await api('/studio/telegram', body); toast(res.warning ? 'Saved, but the bot could not message them: ' + res.warning : msg); load(); };
++      b.appendChild(x);
++    });
++    $('g_chats').appendChild(r);
++  };
++  pending.forEach(p => row(`${p.name}${p.group ? ' (group: everyone in it can add tasks)' : ''} wants to connect`, [['Allow', 'go', {allow: p.id}, 'Allowed.'], ['Ignore', '', {ignore: p.id}, 'Ignored.']]));
++  chats.forEach(c => row(`✓ ${c.name}${c.group ? ' (group)' : ''}`, [['Remove', '', {remove: c.id}, 'Removed.']]));
++}
++// While setting up, look for the "Start" message every few seconds without redrawing the rest of the page.
++setInterval(async () => {
++  if (document.hidden || $('t_timetable').hidden || !st?.telegram?.has_token || st.telegram.chats?.length) return;
++  st.telegram = (await api('/studio/state')).telegram; drawTelegram(true);
++}, 4000);
++const tgBody = () => ({token: $('g_token').value, summary_time: $('g_sum').value, on_tick: $('g_tick').checked});
++const tgSave = async () => { const r = await api('/studio/telegram', tgBody()); if (r.ok) $('g_token').value = ''; else toast('Not saved: ' + r.error); return r.ok; };
++$('g_save').onclick = async () => { if (await tgSave()) { toast('Telegram settings saved.'); load(); } };
++$('g_forget').onclick = async () => { if (!confirm('Disconnect the bot and remove everyone from the list?')) return; await api('/studio/telegram', {forget_token: true}); $('g_token').value = ''; toast('Bot disconnected.'); load(); };
++$('g_test').onclick = async () => { if (!await tgSave()) return; const r = await api('/studio/telegram_test', {}); toast(r.ok ? 'Sent. Check Telegram.' : 'Not sent: ' + r.error); load(); };
+ $('addtt').onclick = () => { cfg.timetable.push({id: 'r' + Date.now().toString(36), time: '', name: '', days: [0,1,2,3,4,5,6]}); touched(); drawTimetable(); };
+-$('tt_addonce').onclick = () => { const v = $('tt_once').value.trim(); if (!v) return; api('/studio/tt', {add: v}).then(() => { $('tt_once').value = ''; load(); }); };
++$('tt_addonce').onclick = () => { const v = $('tt_once').value.trim(); if (!v) return; api('/studio/tt', {add: v, time: $('tt_oncetime').value}).then(() => { $('tt_once').value = ''; $('tt_oncetime').value = ''; load(); }); };
+ const emailBody = () => ({from: $('e_from').value, to: $('e_to').value, summary_time: $('e_sum').value, on_tick: $('e_tick').checked, app_password: $('e_pw').value});
+ $('e_save').onclick = async () => { await api('/studio/email', emailBody()); $('e_pw').value = ''; toast('Email settings saved.'); load(); };
+ $('e_forget').onclick = async () => { await api('/studio/email', {forget_password: true}); toast('Password removed.'); load(); };

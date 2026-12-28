@@ -1,0 +1,558 @@
+diff --git a/.claude/skills/kindle-trmnl/SKILL.md b/.claude/skills/kindle-trmnl/SKILL.md
+index 463495327ec5b92392b0376136c389fa98e1b6e7..d17f8fe3d7664c9b545b85b944e2182db799bd51 100644
+--- a/.claude/skills/kindle-trmnl/SKILL.md
++++ b/.claude/skills/kindle-trmnl/SKILL.md
+@@ -87,6 +87,8 @@ Give them the `studio` link. On it they:
+ 
+ Calendars: Google Calendar on a computer > Settings > the calendar > "Integrate calendar" > **Secret address in iCal format**. Paste that link into the studio. One link per calendar. The contacts Birthdays calendar has no such link.
+ 
++Timetable ("My Day" screen, for a child): the studio's Timetable tab holds the weekly plan (time, task, weekdays), the child's name, today's progress, and Gmail updates. Email goes out through the parent's own Gmail with a Google App password (myaccount.google.com/apppasswords) that the parent types into the studio themselves; never ask for it or type it for them. It emails a minute after each tick (cancelled if unticked), when the child adds a task with "+", and a daily summary at the set time. Config: `timetable`, `kid_name`, `email` in `server/config.json`; daily ticks live in `state.json` (`tt_log`, `tt_extra`).
++
+ On the Kindle: tap a left button to switch screens, tap the top bar for Controls, tap a task or habit box to tick it, "+" on Today adds a task with the Kindle keyboard. Hold anywhere to close the dashboard.
+ 
+ ## Optional: Stats screen (Instagram followers, YouTube subscribers)
+diff --git a/server/server.py b/server/server.py
+index 3e7a2536355a9cfd9a1adc3dedf87d11d895debd..acc849da0a8722db20290a0944cce6796c46ca35 100644
+--- a/server/server.py
++++ b/server/server.py
+@@ -30,6 +30,18 @@ DEFAULT_CFG = {
+     "habits": [{"name": "Workout"}, {"name": "Read 10 min"}, {"name": "Walk 6K steps"}],
+     "countdown": {"title": "Days left", "start": "", "end": "", "note": ""},
+     "note": {"title": "Note", "text": "Write anything here from the studio website."},
++    # Daily timetable for a child: repeats on the given weekdays (0 = Monday). Edited in the studio.
++    "kid_name": "",
++    "timetable": [
++        {"id": "r1", "time": "07:00", "name": "Wake up, brush teeth", "days": [0, 1, 2, 3, 4, 5, 6]},
++        {"id": "r2", "time": "07:30", "name": "Breakfast", "days": [0, 1, 2, 3, 4, 5, 6]},
++        {"id": "r3", "time": "17:00", "name": "Homework", "days": [0, 1, 2, 3, 4]},
++        {"id": "r4", "time": "18:30", "name": "Play outside", "days": [0, 1, 2, 3, 4, 5, 6]},
++        {"id": "r5", "time": "20:00", "name": "Read for 20 minutes", "days": [0, 1, 2, 3, 4, 5, 6]},
++        {"id": "r6", "time": "20:30", "name": "Pack school bag", "days": [6, 0, 1, 2, 3]},
++    ],
++    # Gmail updates. app_password is a Google "App password" the parent creates; it never leaves this computer.
++    "email": {"to": "", "from": "", "app_password": "", "on_tick": True, "summary_time": "20:30"},
+ }
+ 
+ 
+@@ -47,7 +59,8 @@ if not CFG["studio_token"]:
+     CFG["studio_token"] = secrets.token_urlsafe(9)
+ S = load_json(STATE_PATH, {})
+ for k, v in {"pin": None, "idx": -1, "tasks": [], "habit_log": {}, "events": [], "weather": {}, "news": [],
+-             "quote": {}, "photo_i": 0, "next_id": 1}.items():
++             "quote": {}, "photo_i": 0, "next_id": 1,
++             "tt_log": {}, "tt_extra": {}, "outbox": [], "email_status": {}}.items():
+     S.setdefault(k, v)
+ 
+ 
+@@ -255,7 +268,7 @@ GREY, MID = 150, 110
+ _fonts = {}
+ FONT_SANS = os.path.join(HERE, "fonts", "IBMPlexSans.ttf")
+ FONT_MONO = os.path.join(HERE, "fonts", "IBMPlexMono-Bold.ttf")
+-LABELS = {"today": "Today", "calendar": "Calendar", "habits": "Habits", "days": "Days", "weather": "Weather",
++LABELS = {"timetable": "My Day", "today": "Today", "calendar": "Calendar", "habits": "Habits", "days": "Days", "weather": "Weather",
+           "news": "News", "quote": "Quote", "note": "Note", "photo": "Photo", "stats": "Stats"}
+ 
+ 
+@@ -415,7 +428,10 @@ class Canvas:
+ 
+ 
+ def icon(d, key, cx, cy, col):
+-    if key == "today":
++    if key == "timetable":  # clock
++        d.ellipse((cx - 12, cy - 12, cx + 12, cy + 12), outline=col, width=3)
++        d.line((cx, cy - 7, cx, cy, cx + 6, cy + 4), fill=col, width=3)
++    elif key == "today":
+         d.rounded_rectangle((cx - 11, cy - 11, cx + 11, cy + 11), radius=4, outline=col, width=3)
+         d.line((cx - 6, cy, cx - 1, cy + 6, cx + 7, cy - 6), fill=col, width=3)
+     elif key == "days":
+@@ -591,6 +607,225 @@ def draw_calendar():
+     return c.finish()
+ 
+ 
++def star(d, cx, cy, r, col):
++    import math
++    pts = [(cx + math.cos(math.pi / 2 + k * math.pi / 5) * (r if k % 2 == 0 else r * .45),
++            cy - math.sin(math.pi / 2 + k * math.pi / 5) * (r if k % 2 == 0 else r * .45)) for k in range(10)]
++    d.polygon(pts, fill=col)
++
++
++# ---------------------------------------------------------------- timetable (child's day)
++def tt_items(day=None):
++    """The timetable for one day: the repeating items for that weekday plus that day's one-off tasks, by time."""
++    day = day or today()
++    items = [dict(t, once=False) for t in CFG.get("timetable", []) if day.weekday() in t.get("days", range(7))]
++    items += [dict(t, once=True) for t in S["tt_extra"].get(day.isoformat(), [])]
++    return sorted(items, key=lambda t: (t.get("time") or "99:99", t["name"].lower()))
++
++
++def tt_done(day=None):
++    return S["tt_log"].get((day or today()).isoformat(), {})
++
++
++def kid():
++    return (CFG.get("kid_name") or "").strip()
++
++
++def draw_timetable():
++    name = kid()
++    c = Canvas("timetable", f"{name}'s Day" if name else "My Day")
++    d = c.d
++    items, done = tt_items(), tt_done()
++    n_done = sum(1 for t in items if t["id"] in done)
++    c.chip((int(c.header_right) - 54, 14, int(c.header_right) - 16, 42), "+", size=20, a="input",
++           prompt="New task for today", act="tt_add")
++    # progress bar
++    y = HEAD + 12
++    lab = f"{n_done} of {len(items)} done" if items else "Nothing planned"
++    d.text((CX, y), lab, font=F(18, "Bold"), fill=0)
++    bx0, bx1 = CX + 170, CR
++    d.rounded_rectangle((bx0, y + 4, bx1, y + 22), radius=9, outline=0, width=2)
++    if items and n_done:
++        d.rounded_rectangle((bx0 + 3, y + 7, bx0 + 3 + (bx1 - bx0 - 6) * n_done / len(items), y + 19), radius=6, fill=0)
++    top = y + 38
++    if not items:
++        d.text((CX, top + 20), "Tap + to add a task for today,", font=F(20), fill=0)
++        d.text((CX, top + 48), "or plan the week on the studio website.", font=F(20), fill=0)
++        return c.finish()
++    if n_done == len(items):  # celebrate
++        d.rounded_rectangle((CX, LH - 64, CR, LH - 14), radius=10, fill=0)
++        for k, sx in enumerate((CX + 30, CR - 30)):
++            star(d, sx, LH - 39, 16, 255)
++        msg = "All done! Great job" + (f", {name}" if name else "") + "!"
++        d.text(((CX + CR - d.textlength(msg, font=F(24, "Bold"))) / 2, LH - 55), msg, font=F(24, "Bold"), fill=255)
++        bottom = LH - 74
++    else:
++        bottom = LH - 12
++    cols = 1 if len(items) <= 9 else 2
++    per = -(-len(items) // cols)
++    rh = min(54, (bottom - top) / per)
++    fs = 22 if rh >= 46 else (19 if rh >= 38 else 16)
++    box = min(30, int(rh) - 10)
++    cw = (CR - CX) / cols
++    hhmm = now().strftime("%H:%M")
++    nxt = next((t["id"] for t in items if t["id"] not in done), None)
++    for i, t in enumerate(items):
++        col, row = divmod(i, per)
++        x, yy = CX + col * cw, top + row * rh
++        is_done = t["id"] in done
++        cy = yy + rh / 2
++        tl = t.get("time") or ""
++        tw = 64 if fs >= 19 else 54
++        d.text((x, cy - fs * .62), tl, font=F(fs - 3, "Bold"), fill=0 if not is_done else MID)
++        bx = x + tw
++        d.rounded_rectangle((bx, cy - box / 2, bx + box, cy + box / 2), radius=6, outline=0, width=3, fill=0 if is_done else 255)
++        if is_done:
++            d.line((bx + box * .22, cy, bx + box * .42, cy + box * .22, bx + box * .78, cy - box * .24), fill=255, width=3)
++        tx = bx + box + 12
++        label = fit(d, t["name"], F(fs, "SemiBold" if t["id"] == nxt else "Regular"), x + cw - tx - 14)
++        d.text((tx, cy - fs * .68), label, font=F(fs, "SemiBold" if t["id"] == nxt else "Regular"), fill=MID if is_done else 0)
++        if is_done:
++            d.line((tx, cy + 1, tx + d.textlength(label, font=F(fs)), cy + 1), fill=MID, width=2)
++            when = done[t["id"]]
++            ww = d.textlength(when, font=F(13, "Medium"))
++            if tx + d.textlength(label, font=F(fs)) + ww + 20 < x + cw - 8:
++                d.text((x + cw - 12 - ww, cy - 8), when, font=F(13, "Medium"), fill=MID)
++        elif t["id"] == nxt and (not tl or tl <= hhmm):
++            d.polygon([(x - 12, cy - 7), (x - 4, cy), (x - 12, cy + 7)], fill=0)  # "do this now" arrow
++        if row < per - 1:
++            for xx in range(int(x), int(x + cw - 10), 6):
++                d.point((xx, int(yy + rh - 1)), fill=GREY)
++        c.zone((x - 14, yy, x + cw, yy + rh), a="tt", id=t["id"])
++    return c.finish()
++
++
++def tt_toggle(item_id, day_iso, source="kindle"):
++    """Tick or untick a timetable item. A tick queues an email (sent a minute later, if it's still ticked)."""
++    day = date.fromisoformat(day_iso)
++    items = {t["id"]: t for t in tt_items(day)}
++    if item_id not in items:
++        return False
++    log = S["tt_log"].setdefault(day_iso, {})
++    if item_id in log:
++        log.pop(item_id)
++        S["outbox"] = [m for m in S["outbox"] if m.get("check") != [day_iso, item_id]]
++        return True
++    log[item_id] = now().strftime("%H:%M")
++    if email_ready() and day_iso == today().isoformat():
++        S["outbox"].append({"kind": "tick", "check": [day_iso, item_id], "due": (now() + timedelta(seconds=60)).isoformat(),
++                            "tries": 0})
++    return True
++
++
++def email_ready():
++    em = CFG.get("email") or {}
++    return bool(em.get("from") and em.get("app_password") and em.get("on_tick", True))
++
++
++def tt_add(text, day_iso=None, source="kindle"):
++    text = " ".join(str(text).split())[:80]
++    if not text:
++        return False
++    day_iso = day_iso or today().isoformat()
++    S["tt_extra"].setdefault(day_iso, []).append({"id": f"x{S['next_id']}", "time": "", "name": text, "by": source})
++    S["next_id"] += 1
++    if source == "kindle" and email_ready():
++        S["outbox"].append({"kind": "added", "name": text, "due": now().isoformat(), "tries": 0})
++    return True
++
++
++# ---------------------------------------------------------------- Gmail updates
++def tt_summary_text(day=None):
++    day = day or today()
++    items, done = tt_items(day), tt_done(day)
++    lines = [f"{sum(1 for t in items if t['id'] in done)} of {len(items)} tasks done on {day.strftime('%A %d %B')}.", ""]
++    for t in items:
++        mark = f"[x] done at {done[t['id']]}" if t["id"] in done else "[ ] not done"
++        lines.append(f"{mark:<20}  {(t.get('time') or '--:--')}  {t['name']}" + ("  (added today)" if t.get("once") else ""))
++    return "\n".join(lines)
++
++
++def build_email(m):
++    """Subject and body for an outbox entry, or None if it no longer applies."""
++    who = kid() or "Your child"
++    if m["kind"] == "tick":
++        day_iso, item_id = m["check"]
++        if item_id not in S["tt_log"].get(day_iso, {}):
++            return None  # unticked again
++        t = next((t for t in tt_items(date.fromisoformat(day_iso)) if t["id"] == item_id), None)
++        if not t:
++            return None
++        items, done = tt_items(date.fromisoformat(day_iso)), tt_done(date.fromisoformat(day_iso))
++        n = sum(1 for x in items if x["id"] in done)
++        subj = f"✅ {who} finished: {t['name']} ({n}/{len(items)})"
++        if n == len(items):
++            subj = f"🌟 {who} finished everything today! ({n}/{len(items)})"
++        return subj, f"{who} ticked \"{t['name']}\" at {done[item_id]}.\n\n" + tt_summary_text(date.fromisoformat(day_iso))
++    if m["kind"] == "added":
++        return f"➕ {who} added a task: {m['name']}", f"{who} added \"{m['name']}\" to today's timetable on the Kindle.\n\n" + tt_summary_text()
++    if m["kind"] == "summary":
++        items, done = tt_items(date.fromisoformat(m["day"])), tt_done(date.fromisoformat(m["day"]))
++        n = sum(1 for x in items if x["id"] in done)
++        return f"📋 {who}'s day: {n} of {len(items)} done", tt_summary_text(date.fromisoformat(m["day"]))
++    if m["kind"] == "test":
++        return "Kindle timetable: test email", "Email updates from the Kindle timetable are working.\n\n" + tt_summary_text()
++    return None
++
++
++def send_gmail(subject, body):
++    import smtplib, ssl
++    from email.message import EmailMessage
++    em = CFG.get("email") or {}
++    sender, pw = (em.get("from") or "").strip(), (em.get("app_password") or "").replace(" ", "")
++    to = [a.strip() for a in (em.get("to") or sender).split(",") if a.strip()]
++    if not (sender and pw and to):
++        raise RuntimeError("Email isn't set up yet: add your Gmail address and App password in the studio.")
++    msg = EmailMessage()
++    msg["Subject"], msg["From"], msg["To"] = subject, f"Kindle timetable <{sender}>", ", ".join(to)
++    msg.set_content(body)
++    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=30) as s:
++        s.login(sender, pw)
++        s.send_message(msg)
++
++
++def mailer():
++    """Sends queued emails and the evening summary. Failed sends retry every 5 minutes, up to 12 times."""
++    while True:
++        try:
++            with LOCK:
++                em = CFG.get("email") or {}
++                st = (em.get("summary_time") or "").strip()
++                tdy = today().isoformat()
++                if re.fullmatch(r"\d\d:\d\d", st) and now().strftime("%H:%M") >= st and S.get("tt_summary_sent") != tdy:
++                    S["tt_summary_sent"] = tdy
++                    if tt_items():
++                        S["outbox"].append({"kind": "summary", "day": tdy, "due": now().isoformat(), "tries": 0})
++                due = [m for m in S["outbox"] if m["due"] <= now().isoformat()]
++            for m in due:
++                with LOCK:
++                    built = build_email(m)
++                if built:
++                    try:
++                        send_gmail(*built)
++                        with LOCK:
++                            S["email_status"] = {"ok": True, "at": now().isoformat(), "subject": built[0]}
++                    except Exception as e:
++                        with LOCK:
++                            S["email_status"] = {"ok": False, "at": now().isoformat(), "error": str(e)[:200]}
++                            m["tries"] += 1
++                            if m["tries"] < 12:
++                                m["due"] = (now() + timedelta(minutes=5)).isoformat()
++                                continue
++                        print("email failed:", e, flush=True)
++                with LOCK:
++                    S["outbox"] = [x for x in S["outbox"] if x is not m]
++            if due:
++                save()
++        except Exception as e:
++            print("mailer:", e, flush=True)
++        time.sleep(15)
++
++
+ def habit_state(name, day):
+     return S["habit_log"].get(day.isoformat(), {}).get(name)
+ 
+@@ -894,7 +1129,7 @@ def draw_stats():
+     return c.finish()
+ 
+ 
+-DRAW = {"today": draw_today, "calendar": draw_calendar, "habits": draw_habits, "days": draw_days, "weather": draw_weather,
++DRAW = {"timetable": draw_timetable, "today": draw_today, "calendar": draw_calendar, "habits": draw_habits, "days": draw_days, "weather": draw_weather,
+         "news": draw_news, "quote": draw_quote, "stats": draw_stats, "note": draw_note, "photo": draw_photo, "controls": draw_controls}
+ 
+ 
+@@ -955,6 +1190,12 @@ def do_action(q):
+             S["tasks"].append({"id": f"t{S['next_id']}", "name": q["text"].strip()[:120], "done": None})
+             S["next_id"] += 1
+             S["pin"] = cur
++        elif a == "tt":
++            tt_toggle(q.get("id", ""), today().isoformat())
++            S["pin"] = "timetable"
++        elif a == "tt_add" and q.get("text", "").strip():
++            tt_add(q["text"], source=q.get("src", "kindle"))
++            S["pin"] = "timetable"
+         elif a == "habit" and q.get("name") in [h["name"] for h in CFG.get("habits", [])]:
+             day = q.get("day") or today().isoformat()
+             if day <= today().isoformat():
+@@ -1037,6 +1278,23 @@ def clean_settings(b):
+         out["rotation"] = b["rotation"]
+     if isinstance(b.get("habits"), list):
+         out["habits"] = [{"name": str(h.get("name", ""))[:30]} for h in b["habits"] if str(h.get("name", "")).strip()][:8]
++    if isinstance(b.get("timetable"), list):
++        rows = []
++        for t in b["timetable"][:40]:
++            nm = " ".join(str(t.get("name", "")).split())[:80]
++            tm = str(t.get("time", "")).strip()
++            if not nm:
++                continue
++            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", tm):
++                tm = ""
++            tid = str(t.get("id", ""))
++            if not re.fullmatch(r"r[\w-]{1,20}", tid):
++                tid = "r" + secrets.token_hex(4)
++            days = sorted({int(x) for x in t.get("days", []) if str(x).isdigit() and 0 <= int(x) <= 6})
++            rows.append({"id": tid, "time": tm, "name": nm, "days": days})
++        out["timetable"] = rows
++    if "kid_name" in b:
++        out["kid_name"] = " ".join(str(b["kid_name"]).split())[:30]
+     if isinstance(b.get("calendars"), list):
+         out["calendars"] = [{"name": str(c.get("name") or "Calendar")[:30], "url": str(c.get("url", "")).strip(),
+                              "on": c.get("on", True) is not False}
+@@ -1117,7 +1375,11 @@ class Handler(BaseHTTPRequestHandler):
+             return self.send(open(os.path.join(HERE, "studio.html"), "rb").read(), "text/html; charset=utf-8")
+         if u.path == "/studio/state":
+             return self.send({"cfg": {k: CFG.get(k) for k in ("screens", "rotation", "habits", "calendars", "countdown",
+-                                                             "note", "city", "week_hours")},
++                                                             "note", "city", "week_hours", "timetable", "kid_name")},
++                              "tt_today": {"items": tt_items(), "done": tt_done()},
++                              "email": {**{k: v for k, v in (CFG.get("email") or {}).items() if k != "app_password"},
++                                        "has_password": bool((CFG.get("email") or {}).get("app_password"))},
++                              "email_status": S.get("email_status"), "outbox": len(S["outbox"]),
+                               "labels": LABELS, "battery": S.get("battery"), "last_seen": S.get("last_seen"),
+                               "last_screen": S.get("last_screen"), "last_image": S.get("last_image"),
+                               "refresh_s": S.get("refresh_s", CFG.get("refresh_seconds", 1800)), "rotate": S.get("rotate", False),
+@@ -1185,6 +1447,52 @@ class Handler(BaseHTTPRequestHandler):
+                     S["tasks"] = [t for t in S["tasks"] if not t.get("done")]
+             save()
+             return self.send({"ok": True})
++        if u.path == "/studio/email":
++            em = dict(CFG.get("email") or {})
++            for k in ("to", "from"):
++                if k in body:
++                    em[k] = str(body[k]).strip()[:200]
++            if str(body.get("app_password", "")).strip():
++                em["app_password"] = str(body["app_password"]).replace(" ", "")[:64]
++            if body.get("forget_password"):
++                em["app_password"] = ""
++            if "on_tick" in body:
++                em["on_tick"] = bool(body["on_tick"])
++            if "summary_time" in body:
++                stime = str(body["summary_time"]).strip()
++                em["summary_time"] = stime if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", stime) else ""
++            with LOCK:
++                CFG["email"] = em
++                save_cfg()
++            return self.send({"ok": True})
++        if u.path == "/studio/email_test":
++            try:
++                with LOCK:
++                    built = build_email({"kind": "test"})
++                send_gmail(*built)
++                with LOCK:
++                    S["email_status"] = {"ok": True, "at": now().isoformat(), "subject": built[0]}
++                save()
++                return self.send({"ok": True})
++            except Exception as e:
++                msg = str(e)
++                if "535" in msg or "Username and Password" in msg:
++                    msg = "Gmail refused the login. Use an App password (not your normal password), and check the address."
++                return self.send({"ok": False, "error": msg[:300]})
++        if u.path == "/studio/tt":
++            with LOCK:
++                day = today().isoformat()
++                if body.get("add"):
++                    tt_add(body["add"], day, source="studio")
++                if body.get("toggle"):
++                    tt_toggle(body["toggle"], day, source="studio")
++                if body.get("remove"):
++                    S["tt_extra"][day] = [t for t in S["tt_extra"].get(day, []) if t["id"] != body["remove"]]
++                    S["tt_log"].get(day, {}).pop(body["remove"], None)
++                if S.get("last_screen") == "timetable":
++                    S["pin"] = "timetable"
++            save()
++            return self.send({"ok": True})
+         if u.path == "/studio/photo_delete":
+             name = os.path.basename(body.get("name", ""))
+             if name in photo_files():
+@@ -1205,5 +1513,6 @@ if __name__ == "__main__":
+         sys.exit(0)
+     save_cfg()
+     threading.Thread(target=refresher, daemon=True).start()
++    threading.Thread(target=mailer, daemon=True).start()
+     print(f"Kindle dashboard on port {CFG['port']}  studio: /studio?k={CFG['studio_token']}", flush=True)
+     ThreadingHTTPServer(("0.0.0.0", CFG["port"]), Handler).serve_forever()
+diff --git a/server/studio.html b/server/studio.html
+index 49b5eaab38f8893752c6bbfb7e1b8470b1f9b551..0daba7ba668623bd1ac8005c406baf9051c896f1 100644
+--- a/server/studio.html
++++ b/server/studio.html
+@@ -24,7 +24,7 @@ button { font: 600 14px var(--sans); padding: 8px 12px; border: 2px solid var(--
+ button.on, button.primary { background: var(--ink); color: var(--paper); }
+ button.go { background: var(--mark); border-color: var(--mark); color: var(--markink); }
+ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 3px solid var(--mark); outline-offset: 2px; }
+-input[type=text], input[type=date], input[type=url], textarea { font: 14px var(--sans); padding: 7px 8px; border: 1.5px solid var(--rule); border-radius: 6px; background: var(--paper); color: var(--ink); width: 100%; min-width: 0; }
++input[type=text], input[type=date], input[type=url], input[type=time], input[type=email], input[type=password], textarea { font: 14px var(--sans); padding: 7px 8px; border: 1.5px solid var(--rule); border-radius: 6px; background: var(--paper); color: var(--ink); width: 100%; min-width: 0; }
+ textarea { min-height: 120px; resize: vertical; }
+ label.f { display: grid; gap: 3px; font-size: 13px; color: var(--ink2); }
+ .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@@ -39,6 +39,13 @@ label.f { display: grid; gap: 3px; font-size: 13px; color: var(--ink2); }
+ .item { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; }
+ .cal { display: grid; grid-template-columns: auto 110px 1fr auto; gap: 6px; align-items: center; }
+ .x { padding: 4px 9px; }
++.tt { display: grid; grid-template-columns: 110px 1fr auto auto; gap: 6px; align-items: center; }
++.days { display: flex; gap: 2px; }
++.days button { padding: 4px 6px; font-size: 12px; min-width: 26px; }
++.prog { display: grid; gap: 4px; }
++.prog div { display: grid; grid-template-columns: auto 60px 1fr auto auto; gap: 8px; align-items: center; }
++.ok { color: var(--mark); font-weight: 600; } .bad { color: var(--warn); font-weight: 600; }
++@media (max-width: 640px) { .tt { grid-template-columns: 90px 1fr auto; } .tt .days { grid-column: 1 / -1; } }
+ .savebar { position: sticky; bottom: 12px; display: flex; gap: 10px; align-items: center; padding: 10px 14px; border: 2px solid var(--ink); border-radius: 8px; background: var(--panel); }
+ .savebar[hidden] { display: none; }
+ .now img { width: 100%; background: #fff; border: 2px solid var(--ink); border-radius: 4px; }
+@@ -63,6 +70,7 @@ section[hidden] { display: none; }
+     <span class="status" id="status">Loading…</span>
+     <nav class="tabs" id="tabs">
+       <button data-t="screens" class="on">Screens</button>
++      <button data-t="timetable">Timetable</button>
+       <button data-t="settings">Settings</button>
+       <button data-t="tasks">Tasks</button>
+       <button data-t="photos">Photos</button>
+@@ -95,6 +103,31 @@ section[hidden] { display: none; }
+         <div class="pick" id="pick"></div>
+       </section>
+ 
++      <section id="t_timetable" class="panel" hidden>
++        <h2>Today on the Kindle</h2>
++        <p class="note" id="tt_sum"></p>
++        <div class="prog" id="tt_today"></div>
++        <div class="row"><input type="text" id="tt_once" placeholder="Add a task just for today" style="flex:1"><button class="primary" id="tt_addonce">Add for today</button></div>
++
++        <h2 style="margin-top:14px">Weekly timetable</h2>
++        <label class="f">Child's name (shown as "…'s Day" and in emails)<input type="text" id="s_kid" placeholder="e.g. Aarav"></label>
++        <p class="note">Each task repeats on the days you pick. Leave the time empty for "any time". Press Save to Kindle when done.</p>
++        <div class="list" id="s_tt"></div>
++        <button id="addtt">+ Add task</button>
++
++        <h2 style="margin-top:14px">Email updates (Gmail)</h2>
++        <p class="note">Emails come from your own Gmail. Google needs an <b>App password</b> for this, not your normal password: turn on 2-Step Verification, then go to <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a>, create one called "Kindle" and paste the 16 letters below. It is stored only on this computer.</p>
++        <div class="two">
++          <label class="f">Send from (your Gmail address)<input type="email" id="e_from" placeholder="you@gmail.com"></label>
++          <label class="f">Send to (comma-separate several)<input type="text" id="e_to" placeholder="you@gmail.com"></label>
++          <label class="f">App password<input type="password" id="e_pw" autocomplete="new-password"></label>
++          <label class="f">Daily summary at (empty = none)<input type="time" id="e_sum"></label>
++        </div>
++        <label class="row" style="font-size:14px"><input type="checkbox" id="e_tick"> Email me each time a task is ticked or added on the Kindle</label>
++        <div class="row"><button class="go" id="e_save">Save email settings</button><button id="e_test">Send test email</button><button id="e_forget">Forget password</button></div>
++        <p class="note" id="e_status"></p>
++      </section>
++
+       <section id="t_settings" class="panel" hidden>
+         <h2>Settings</h2>
+         <label class="f">City for weather<input type="text" id="s_city" placeholder="e.g. London"></label>
+@@ -171,7 +204,7 @@ async function load() {
+   if (st.last_image) $('nowimg').src = `/img/${st.last_image}.png`;
+   $('nowimg').style.transform = st.last_image ? `rotate(${cfg.rotation === 270 ? -90 : 90}deg) scale(.75)` : '';
+   $('nowcap').textContent = st.last_screen ? `Showing: ${st.labels[st.last_screen] || st.last_screen}` : 'The Kindle has not connected yet.';
+-  drawControls(); drawPick(); drawSettings(); drawTasks(); drawPhotos();
++  drawControls(); drawPick(); drawSettings(); drawTasks(); drawPhotos(); drawTimetable();
+ }
+ function choice(el, opts, cur, pick) {
+   el.innerHTML = '';
+@@ -243,7 +276,68 @@ function drawSettings() {
+ $('addcal').onclick = () => { cfg.calendars.push({name: '', url: '', on: true}); mark(); drawSettings(); };
+ $('addhabit').onclick = () => { cfg.habits.push({name: 'New habit'}); mark(); drawSettings(); };
+ $('save').onclick = async () => { await api('/studio/save', cfg); dirty = false; $('savebar').hidden = true; toast('Saved. The Kindle shows it at its next refresh.'); setTimeout(load, 1500); };
+-$('discard').onclick = () => { dirty = false; $('savebar').hidden = true; cfg = clone(st.cfg); drawPick(); drawSettings(); };
++$('discard').onclick = () => { dirty = false; $('savebar').hidden = true; cfg = clone(st.cfg); drawPick(); drawSettings(); drawTimetable(); };
++
++const DAYS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
++function touched() { dirty = true; $('savebar').hidden = false; }
++function drawTimetable() {
++  cfg.timetable = cfg.timetable || [];
++  bind('s_kid', () => cfg.kid_name, v => cfg.kid_name = v);
++  $('s_tt').innerHTML = '';
++  cfg.timetable.forEach((t, i) => {
++    const r = document.createElement('div'); r.className = 'tt';
++    r.innerHTML = `<input type="time" aria-label="Time"><input type="text" placeholder="Task, e.g. Homework" aria-label="Task"><div class="days"></div><button class="x" aria-label="Remove">×</button>`;
++    const [tm, nm, dd, x] = r.children;
++    tm.value = t.time || ''; nm.value = t.name || '';
++    tm.oninput = () => { t.time = tm.value; touched(); };
++    nm.oninput = () => { t.name = nm.value; touched(); };
++    DAYS.forEach((l, k) => {
++      const b = document.createElement('button'); b.textContent = l; b.title = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'][k];
++      if ((t.days || []).includes(k)) b.className = 'on';
++      b.onclick = () => { t.days = t.days || []; t.days = t.days.includes(k) ? t.days.filter(v => v !== k) : [...t.days, k]; b.classList.toggle('on'); touched(); };
++      dd.appendChild(b);
++    });
++    x.onclick = () => { cfg.timetable.splice(i, 1); touched(); drawTimetable(); };
++    $('s_tt').appendChild(r);
++  });
++  const today = st.tt_today, done = today.done;
++  $('tt_sum').textContent = today.items.length ? `${Object.keys(done).filter(id => today.items.some(t => t.id === id)).length} of ${today.items.length} done today. Tick here too if you like.` : 'Nothing planned for today.';
++  $('tt_today').innerHTML = '';
++  today.items.forEach(t => {
++    const r = document.createElement('div');
++    r.innerHTML = `<input type="checkbox" aria-label="Done"><b></b><span></span><span class="note"></span>${t.once ? '<button class="x" aria-label="Remove">×</button>' : '<span></span>'}`;
++    const [cb, tm, nm, when, x] = r.children;
++    cb.checked = t.id in done; tm.textContent = t.time || '–'; nm.textContent = t.name + (t.once ? ' (today only)' : '');
++    when.textContent = done[t.id] ? 'done ' + done[t.id] : '';
++    cb.onchange = () => api('/studio/tt', {toggle: t.id}).then(load);
++    if (t.once) x.onclick = () => api('/studio/tt', {remove: t.id}).then(load);
++    $('tt_today').appendChild(r);
++  });
++  const em = st.email || {};
++  if (document.activeElement?.closest?.('#t_timetable .two') == null) {
++    $('e_from').value = em.from || ''; $('e_to').value = em.to || ''; $('e_sum').value = em.summary_time || '';
++    $('e_tick').checked = em.on_tick !== false;
++    $('e_pw').placeholder = em.has_password ? 'saved (type to replace)' : 'xxxx xxxx xxxx xxxx';
++  }
++  const es = st.email_status;
++  $('e_status').innerHTML = '';
++  if (es && es.at) {
++    const s = document.createElement('span'); s.className = es.ok ? 'ok' : 'bad';
++    s.textContent = (es.ok ? 'Last email sent ' : 'Last email failed ') + new Date(es.at).toLocaleString([], {hour: '2-digit', minute: '2-digit', day: 'numeric', month: 'short'}) + (es.ok ? ': ' + es.subject : ': ' + es.error);
++    $('e_status').appendChild(s);
++  }
++  if (st.outbox) $('e_status').append(` · ${st.outbox} waiting to send`);
++}
++$('addtt').onclick = () => { cfg.timetable.push({id: 'r' + Date.now().toString(36), time: '', name: '', days: [0,1,2,3,4,5,6]}); touched(); drawTimetable(); };
++$('tt_addonce').onclick = () => { const v = $('tt_once').value.trim(); if (!v) return; api('/studio/tt', {add: v}).then(() => { $('tt_once').value = ''; load(); }); };
++const emailBody = () => ({from: $('e_from').value, to: $('e_to').value, summary_time: $('e_sum').value, on_tick: $('e_tick').checked, app_password: $('e_pw').value});
++$('e_save').onclick = async () => { await api('/studio/email', emailBody()); $('e_pw').value = ''; toast('Email settings saved.'); load(); };
++$('e_forget').onclick = async () => { await api('/studio/email', {forget_password: true}); toast('Password removed.'); load(); };
++$('e_test').onclick = async () => {
++  await api('/studio/email', emailBody()); $('e_pw').value = '';
++  toast('Sending…'); const r = await api('/studio/email_test', {});
++  toast(r.ok ? 'Sent. Check your inbox.' : 'Not sent: ' + r.error); load();
++};
+ 
+ function drawTasks() {
+   $('tasklist').innerHTML = '';
